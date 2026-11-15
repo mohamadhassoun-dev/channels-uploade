@@ -1,0 +1,43 @@
+import { Toaster } from "@/components/ui/sonner";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import NotFound from "@/pages/NotFound";
+import { Route, Switch } from "wouter";
+import ErrorBoundary from "./components/ErrorBoundary";
+import { ThemeProvider } from "./contexts/ThemeContext";
+import PlayoutLayout from "./components/PlayoutLayout";
+import ChannelsPage from "./pages/Channels";
+import ChannelDetailPage from "./pages/ChannelDetail";
+import ConfigurationPage from "./pages/Configuration";
+import LogsPage from "./pages/Logs";
+import SystemStatusPage from "./pages/SystemStatus";
+
+function Router() {
+  return (
+    <PlayoutLayout>
+      <Switch>
+        <Route path="/" component={ChannelsPage} />
+        <Route path="/channels" component={ChannelsPage} />
+        <Route path="/channels/:id" component={ChannelDetailPage} />
+        <Route path="/configuration" component={ConfigurationPage} />
+        <Route path="/logs" component={LogsPage} />
+        <Route path="/system" component={SystemStatusPage} />
+        <Route component={NotFound} />
+      </Switch>
+    </PlayoutLayout>
+  );
+}
+
+function App() {
+  return (
+    <ErrorBoundary>
+      <ThemeProvider defaultTheme="dark">
+        <TooltipProvider>
+          <Toaster theme="dark" position="top-right" />
+          <Router />
+        </TooltipProvider>
+      </ThemeProvider>
+    </ErrorBoundary>
+  );
+}
+
+export default App;
