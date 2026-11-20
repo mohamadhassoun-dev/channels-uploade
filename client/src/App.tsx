@@ -9,7 +9,9 @@ import ChannelsPage from "./pages/Channels";
 import ChannelDetailPage from "./pages/ChannelDetail";
 import ConfigurationPage from "./pages/Configuration";
 import LogsPage from "./pages/Logs";
+import OutputsPage from "./pages/Outputs";
 import SystemStatusPage from "./pages/SystemStatus";
+import UsagePage from "./pages/Usage";
 
 function Router() {
   return (
@@ -19,8 +21,10 @@ function Router() {
         <Route path="/channels" component={ChannelsPage} />
         <Route path="/channels/:id" component={ChannelDetailPage} />
         <Route path="/configuration" component={ConfigurationPage} />
+        <Route path="/outputs" component={OutputsPage} />
         <Route path="/logs" component={LogsPage} />
         <Route path="/system" component={SystemStatusPage} />
+        <Route path="/usage" component={UsagePage} />
         <Route component={NotFound} />
       </Switch>
     </PlayoutLayout>

@@ -145,8 +145,9 @@ describe("buildFfmpegArgs — concat playlist mode (useConcat=true)", () => {
       undefined,
       true
     );
-    expect(args[0]).toBe("-f");
-    expect(args[1]).toBe("concat");
+    // -re keeps the concat input at real time so output stays near -muxrate
+    expect(args[0]).toBe("-re");
+    expect(args[args.indexOf("-f") + 1]).toBe("concat");
     expect(args).toContain("-safe");
     expect(args[args.indexOf("-safe") + 1]).toBe("0");
     expect(args).toContain("-stream_loop");
@@ -155,7 +156,7 @@ describe("buildFfmpegArgs — concat playlist mode (useConcat=true)", () => {
     expect(args[args.indexOf("-i") + 1]).toBe("/tmp/playout_ch1.txt");
   });
 
-  it("does not include -re in concat mode", () => {
+  it("paces concat mode with -re before the input", () => {
     const args = streamEngine.buildFfmpegArgs(
       "/tmp/playlist.txt",
       "192.168.0.101",
@@ -166,7 +167,8 @@ describe("buildFfmpegArgs — concat playlist mode (useConcat=true)", () => {
       undefined,
       true
     );
-    expect(args).not.toContain("-re");
+    expect(args).toContain("-re");
+    expect(args.indexOf("-re")).toBeLessThan(args.indexOf("-i"));
   });
 
   it("still outputs udp:// URL in concat mode", () => {

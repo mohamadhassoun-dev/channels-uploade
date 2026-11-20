@@ -5,6 +5,7 @@ import {
   Settings,
   ScrollText,
   Activity,
+  BarChart3,
   Radio,
   ChevronRight,
   Zap,
@@ -14,7 +15,9 @@ import { trpc } from "@/lib/trpc";
 const navItems = [
   { href: "/channels", label: "Channels", icon: Tv2, description: "Manage playout channels" },
   { href: "/configuration", label: "Configuration", icon: Settings, description: "NIC & stream settings" },
+  { href: "/outputs", label: "Outputs", icon: Radio, description: "Destination IP:port per channel" },
   { href: "/logs", label: "Logs", icon: ScrollText, description: "Stream & FFmpeg logs" },
+  { href: "/usage", label: "Data Usage", icon: BarChart3, description: "Hourly to all-time volume" },
   { href: "/system", label: "System Status", icon: Activity, description: "Server health & stats" },
 ];
 

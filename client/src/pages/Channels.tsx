@@ -1,7 +1,10 @@
+import { useState } from "react";
 import { trpc } from "@/lib/trpc";
 import { Link } from "wouter";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
 import { toast } from "sonner";
@@ -20,7 +23,21 @@ import {
   WifiOff,
   AlertCircle,
   Loader2,
+  Pencil,
+  Plus,
+  Trash2,
 } from "lucide-react";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 
 function StatusBadge({ status }: { status: string }) {
   const config = {
@@ -48,6 +65,25 @@ function StatusBadge({ status }: { status: string }) {
 
 function ChannelCard({ channel }: { channel: any }) {
   const utils = trpc.useUtils();
+  // Inline rename
+  const [editingName, setEditingName] = useState(false);
+  const [draftName, setDraftName] = useState(channel.name);
+  const renameMut = trpc.channels.update.useMutation({
+    onSuccess: () => {
+      toast.success("Channel renamed");
+      utils.channels.list.invalidate();
+    },
+    onError: (e) => toast.error(e.message),
+  });
+  const saveName = () => {
+    const next = draftName.trim();
+    setEditingName(false);
+    if (!next || next === channel.name) {
+      setDraftName(channel.name);
+      return;
+    }
+    renameMut.mutate({ id: channel.id, name: next });
+  };
   const startMut = trpc.channels.start.useMutation({
     onSuccess: (r) => {
       toast.success(r.message);
@@ -69,8 +105,30 @@ function ChannelCard({ channel }: { channel: any }) {
     },
     onError: (e) => toast.error(e.message),
   });
+  const deleteMut = trpc.channels.delete.useMutation({
+    onSuccess: (r) => {
+      toast.success(`Channel ${r.channelNumber} deleted`);
+      utils.channels.list.invalidate();
+      utils.channels.liveStates.invalidate();
+    },
+    onError: (e) => toast.error(e.message),
+  });
 
   const { data: config } = trpc.streamConfig.get.useQuery({ channelId: channel.id });
+  const [editingVlc, setEditingVlc] = useState(false);
+  const [vlcPortDraft, setVlcPortDraft] = useState("");
+  const vlcMut = trpc.streamConfig.update.useMutation({
+    onSuccess: () => {
+      toast.success("VLC destination saved");
+      setEditingVlc(false);
+      utils.streamConfig.get.invalidate({ channelId: channel.id });
+    },
+    onError: (e) => toast.error(e.message),
+  });
+  const { data: liveStates } = trpc.channels.liveStates.useQuery(undefined, {
+    refetchInterval: 3000,
+  });
+  const warnings = liveStates?.find((s) => s.channelId === channel.id)?.warnings ?? [];
 
   const progress =
     channel.totalSeconds > 0
@@ -122,19 +180,133 @@ function ChannelCard({ channel }: { channel: any }) {
             >
               {channel.channelNumber}
             </div>
-            <div>
-              <div className="text-sm font-semibold text-foreground leading-none">
-                {channel.name}
-              </div>
+            <div className="min-w-0">
+              {editingName ? (
+                <Input
+                  autoFocus
+                  value={draftName}
+                  maxLength={60}
+                  onChange={(e) => setDraftName(e.target.value)}
+                  onBlur={saveName}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") saveName();
+                    if (e.key === "Escape") {
+                      setEditingName(false);
+                      setDraftName(channel.name);
+                    }
+                  }}
+                  className="h-6 w-36 px-1.5 text-sm font-semibold bg-muted border-border"
+                />
+              ) : (
+                <div className="flex items-center gap-1 min-w-0">
+                  <div className="text-sm font-semibold text-foreground leading-none truncate max-w-40">
+                    {channel.name}
+                  </div>
+                  <button
+                    onClick={() => {
+                      setDraftName(channel.name);
+                      setEditingName(true);
+                    }}
+                    title="Rename channel"
+                    className="opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-primary transition-all shrink-0">
+                    <Pencil className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
               {config && (
                 <div className="text-xs text-muted-foreground font-mono mt-0.5">
                   {config.outputIp}:{config.outputPort}
                 </div>
               )}
+              {config && (
+                <div className="text-xs text-muted-foreground font-mono mt-0.5 flex items-center gap-1">
+                  {editingVlc ? (
+                    <>
+                      <span>VLC: udp://@192.168.0.2:</span>
+                      <input
+                        autoFocus
+                        type="number"
+                        value={vlcPortDraft}
+                        onChange={(e) => setVlcPortDraft(e.target.value)}
+                        className="w-16 bg-transparent border border-border rounded px-1"
+                      />
+                      <button
+                        onClick={() =>
+                          vlcMut.mutate({
+                            channelId: channel.id,
+                            secondaryIp: "192.168.0.2",
+                            secondaryPort: Number(vlcPortDraft),
+                          })
+                        }
+                        className="text-primary">
+                        Save
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <span title="Open this in VLC: Media → Open Network Stream">
+                        {config.secondaryIp && config.secondaryPort
+                          ? `VLC: udp://@${config.secondaryIp}:${config.secondaryPort}`
+                          : "VLC: not set"}
+                      </span>
+                      <button
+                        onClick={() => {
+                          setVlcPortDraft(String(config.secondaryPort ?? ""));
+                          setEditingVlc(true);
+                        }}
+                        title="Set VLC port"
+                        className="text-muted-foreground hover:text-primary">
+                        <Pencil className="w-3 h-3" />
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           </div>
-          <StatusBadge status={channel.status} />
+          <div className="flex items-center gap-1 shrink-0">
+            <StatusBadge status={channel.status} />
+            <AlertDialog>
+              <AlertDialogTrigger asChild>
+                <button
+                  title="Delete channel"
+                  className="opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-[var(--status-error)] transition-all p-0.5 shrink-0">
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>Delete “{channel.name}”?</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    Channel {channel.channelNumber} is removed
+                    {channel.status === "active" ? " and its stream is stopped" : ""} together with its
+                    playlist, stream config and logs. Video files on disk are not deleted.
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel>Cancel</AlertDialogCancel>
+                  <AlertDialogAction
+                    className="bg-[var(--status-error)] text-white hover:bg-[var(--status-error)]/90"
+                    onClick={() => deleteMut.mutate({ id: channel.id })}>
+                    {deleteMut.isPending ? "Deleting…" : "Delete channel"}
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          </div>
         </div>
+
+        {/* Live health — pacing and network backpressure */}
+        {isActive && warnings.length > 0 && (
+          <div className="mb-3 flex items-start gap-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1.5">
+            <AlertCircle className="w-3 h-3 text-amber-600 shrink-0 mt-0.5" />
+            <div className="text-[10px] leading-tight text-amber-700 space-y-0.5">
+              {warnings.map((w) => (
+                <div key={w}>{w}</div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Current episode */}
         <div className="mb-3 min-h-[40px]">
@@ -258,6 +430,33 @@ export default function ChannelsPage() {
   });
   const utils = trpc.useUtils();
 
+  // Create channel form
+  const [showCreate, setShowCreate] = useState(false);
+  const [newChannelName, setNewChannelName] = useState("");
+  const [newChannelNumber, setNewChannelNumber] = useState("");
+  const createMut = trpc.channels.create.useMutation({
+    onSuccess: (r) => {
+      toast.success(`Channel ${r.channelNumber} created`);
+      setShowCreate(false);
+      setNewChannelName("");
+      setNewChannelNumber("");
+      utils.channels.list.invalidate();
+    },
+    onError: (e) => toast.error(e.message),
+  });
+  const submitCreate = () => {
+    const name = newChannelName.trim();
+    if (!name) {
+      toast.error("Enter a channel name");
+      return;
+    }
+    const num = newChannelNumber.trim() ? Number(newChannelNumber.trim()) : undefined;
+    if (num !== undefined && (!Number.isInteger(num) || num < 1 || num > 64)) {
+      toast.error("Channel number must be between 1 and 64");
+      return;
+    }
+    createMut.mutate({ name, channelNumber: num });
+  };
   const startAllMut = trpc.channels.startAll.useMutation({
     onSuccess: () => {
       toast.success("All channels starting...");
@@ -288,6 +487,14 @@ export default function ChannelsPage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            className="h-8 text-xs gap-1.5"
+            onClick={() => setShowCreate((v) => !v)}
+          >
+            <Plus className="w-3.5 h-3.5" />
+            New Channel
+          </Button>
           <Button
             size="sm"
             variant="outline"
@@ -323,6 +530,51 @@ export default function ChannelsPage() {
         </div>
       </div>
 
+      {/* New channel form */}
+      {showCreate && (
+        <div className="bg-card border border-border rounded-xl p-4 mb-6">
+          <div className="flex items-center gap-2 mb-3">
+            <Plus className="w-4 h-4 text-primary/70" />
+            <span className="text-sm font-medium">New Channel</span>
+          </div>
+          <div className="flex items-end gap-2">
+            <div className="flex-1">
+              <Label className="text-xs text-muted-foreground mb-1 block">Name</Label>
+              <Input
+                autoFocus
+                value={newChannelName}
+                maxLength={60}
+                onChange={(e) => setNewChannelName(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") submitCreate(); }}
+                placeholder="Sports HD"
+                className="text-xs bg-muted border-border"
+              />
+            </div>
+            <div className="w-32">
+              <Label className="text-xs text-muted-foreground mb-1 block">Number (optional)</Label>
+              <Input
+                value={newChannelNumber}
+                onChange={(e) => setNewChannelNumber(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") submitCreate(); }}
+                placeholder="auto"
+                inputMode="numeric"
+                className="text-xs font-mono bg-muted border-border"
+              />
+            </div>
+            <Button size="sm" className="h-8 gap-1.5" onClick={submitCreate} disabled={createMut.isPending}>
+              {createMut.isPending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+              Create
+            </Button>
+            <Button size="sm" variant="ghost" className="h-8" onClick={() => setShowCreate(false)}>
+              Cancel
+            </Button>
+          </div>
+          <p className="text-[10px] text-muted-foreground mt-2">
+            A default stream config is created automatically — set its output IP and port on the channel page.
+          </p>
+        </div>
+      )}
+
       {/* Stats row */}
       <div className="grid grid-cols-4 gap-3 mb-6">
         {[
@@ -350,6 +602,11 @@ export default function ChannelsPage() {
         </div>
       ) : (
         <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+          {(channelList ?? []).length === 0 && (
+            <div className="col-span-full py-12 text-center text-sm text-muted-foreground">
+              No channels yet — use <span className="text-foreground font-medium">New Channel</span> to add one.
+            </div>
+          )}
           {(channelList ?? []).map((channel) => (
             <ChannelCard key={channel.id} channel={channel} />
           ))}

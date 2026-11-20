@@ -1,18 +1,26 @@
 /**
  * Database initializer for SQLite.
- * Creates all tables and seeds the two DEXIN playout channels on first run.
+ * Creates all tables and seeds the first DEXIN playout channel on first run.
  */
 import { getDb } from "./db";
-import { channels, episodes, streamConfigs, streamLogs, qamConfig } from "../drizzle/schema";
+import { appMeta, channels, streamConfigs, qamConfig } from "../drizzle/schema";
 import { eq } from "drizzle-orm";
 
-/** Two independent SPTS channels — one destination IP:port per DEXIN input. */
+/** First playout channel (one destination IP:port per DEXIN input). */
 const SEED_CHANNELS = [
   { channelNumber: 1, name: "Channel 1", outputIp: "192.168.0.101", outputPort: 1234 },
-  { channelNumber: 2, name: "Channel 2", outputIp: "192.168.0.102", outputPort: 1234 },
 ];
 
+/** app_meta key recording that the one-time default-channel seed already ran. */
+const CHANNEL_SEED_MARKER = "channels_seeded";
+
 const CREATE_SQL = `
+CREATE TABLE IF NOT EXISTS \`app_meta\` (
+  \`key\` text PRIMARY KEY NOT NULL,
+  \`value\` text NOT NULL,
+  \`updatedAt\` text DEFAULT (datetime('now')) NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS \`users\` (
   \`id\` integer PRIMARY KEY AUTOINCREMENT NOT NULL,
   \`openId\` text NOT NULL,
@@ -73,9 +81,13 @@ CREATE TABLE IF NOT EXISTS \`qam_config\` (
   \`modulation\` text DEFAULT 'QAM256' NOT NULL,
   \`deviceIp\` text DEFAULT '192.168.1.1',
   \`devicePort\` integer DEFAULT 80,
+  \`deviceUser\` text,
+  \`devicePassword\` text,
   \`notes\` text,
   \`sourceIp\` text DEFAULT '',
   \`selectedNicName\` text DEFAULT '',
+  \`inputSlots\` integer DEFAULT 32 NOT NULL,
+  \`outputSlots\` integer DEFAULT 32 NOT NULL,
   \`updatedAt\` text DEFAULT (datetime('now')) NOT NULL
 );
 
@@ -87,6 +99,34 @@ CREATE TABLE IF NOT EXISTS \`qam_channel_map\` (
   \`updatedAt\` text DEFAULT (datetime('now')) NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS \`qam_channel_map_channelId_unique\` ON \`qam_channel_map\` (\`channelId\`);
+
+CREATE TABLE IF NOT EXISTS \`conversion_jobs\` (
+  \`id\` integer PRIMARY KEY AUTOINCREMENT NOT NULL,
+  \`channelId\` integer NOT NULL,
+  \`running\` integer DEFAULT 0 NOT NULL,
+  \`total\` integer DEFAULT 0 NOT NULL,
+  \`done\` integer DEFAULT 0 NOT NULL,
+  \`converted\` integer DEFAULT 0 NOT NULL,
+  \`already\` integer DEFAULT 0 NOT NULL,
+  \`failed\` integer DEFAULT 0 NOT NULL,
+  \`currentEpisodeId\` integer,
+  \`currentFilename\` text,
+  \`currentPercent\` integer DEFAULT 0 NOT NULL,
+  \`items\` text DEFAULT '[]' NOT NULL,
+  \`interrupted\` integer DEFAULT 0 NOT NULL,
+  \`startedAt\` text,
+  \`finishedAt\` text,
+  \`updatedAt\` text DEFAULT (datetime('now')) NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS \`conversion_jobs_channelId_unique\` ON \`conversion_jobs\` (\`channelId\`);
+
+CREATE TABLE IF NOT EXISTS \`usage_hourly\` (
+  \`id\` integer PRIMARY KEY AUTOINCREMENT NOT NULL,
+  \`channelId\` integer NOT NULL,
+  \`hour\` text NOT NULL,
+  \`bytes\` integer DEFAULT 0 NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS \`usage_hourly_channel_hour_unique\` ON \`usage_hourly\` (\`channelId\`, \`hour\`);
 
 CREATE TABLE IF NOT EXISTS \`stream_logs\` (
   \`id\` integer PRIMARY KEY AUTOINCREMENT NOT NULL,
@@ -112,6 +152,38 @@ export async function initDatabase() {
     }
     console.log("[DB Init] Tables created/verified");
 
+    // Optional second destination per channel (e.g. VLC) for databases created earlier
+    for (const statement of [
+      "ALTER TABLE `stream_configs` ADD COLUMN `secondaryIp` text",
+      "ALTER TABLE `stream_configs` ADD COLUMN `secondaryPort` integer",
+    ]) {
+      try {
+        await db.run(statement as any);
+      } catch {
+        // Column already exists — nothing to do
+      }
+    }
+
+    // Added columns for databases created before the modulator login existed
+    for (const column of ["deviceUser", "devicePassword"]) {
+      try {
+        await db.run(`ALTER TABLE \`qam_config\` ADD COLUMN \`${column}\` text`);
+        console.log(`[DB Init] Added qam_config.${column}`);
+      } catch {
+        // Column already exists — nothing to do
+      }
+    }
+
+    // Slot capacity for modulators sold with a different carrier count
+    for (const column of ["inputSlots", "outputSlots"]) {
+      try {
+        await db.run(`ALTER TABLE \`qam_config\` ADD COLUMN \`${column}\` integer DEFAULT 32`);
+        console.log(`[DB Init] Added qam_config.${column}`);
+      } catch {
+        // Column already exists — nothing to do
+      }
+    }
+
     // Migrate existing stream configs: update 192.168.1.x → 192.168.0.x and rtp → udp
     try {
       const configs = await db.select().from(streamConfigs);
@@ -132,77 +204,54 @@ export async function initDatabase() {
       console.warn("[DB Init] Migration step skipped:", e);
     }
 
-    // Two-channel profile: drop unused extras from an older 10-channel database.
-    // Channels that already have episodes, a folder, or live/error state are kept.
-    const existing = await db.select().from(channels);
-    const removed: number[] = [];
-    for (const ch of existing) {
-      if (ch.channelNumber <= SEED_CHANNELS.length) continue;
-      const [ep] = await db
-        .select({ id: episodes.id })
-        .from(episodes)
-        .where(eq(episodes.channelId, ch.id))
-        .limit(1);
-      const isConfigured =
-        Boolean(ep) || Boolean(ch.folderPath) || ch.status === "active" || ch.status === "error";
-      if (isConfigured) {
-        console.warn(`[DB Init] Keeping configured extra channel ${ch.channelNumber}`);
-        continue;
-      }
-      await db.delete(streamConfigs).where(eq(streamConfigs.channelId, ch.id));
-      await db.delete(streamLogs).where(eq(streamLogs.channelId, ch.id));
-      await db.delete(episodes).where(eq(episodes.channelId, ch.id));
-      await db.delete(channels).where(eq(channels.id, ch.id));
-      removed.push(ch.channelNumber);
-    }
-    if (removed.length > 0) {
-      console.log(`[DB Init] Removed unused channels: ${removed.join(", ")}`);
-    }
+    // Seed the two default channels once, on a fresh database only. Channels the
+    // user adds or deletes must survive a restart, so seeding never re-runs and
+    // nothing is deleted here.
+    const [seedMarker] = await db
+      .select()
+      .from(appMeta)
+      .where(eq(appMeta.key, CHANNEL_SEED_MARKER))
+      .limit(1);
 
-    // Ensure the two playout channels and their stream configs exist.
-    for (const seed of SEED_CHANNELS) {
-      const [ch] = await db
-        .select()
-        .from(channels)
-        .where(eq(channels.channelNumber, seed.channelNumber))
-        .limit(1);
-
-      let channelId = ch?.id;
-      if (!ch) {
-        const [created] = await db
-          .insert(channels)
-          .values({
-            channelNumber: seed.channelNumber,
-            name: seed.name,
-            loopEnabled: true,
-            status: "idle",
-          })
-          .returning();
-        channelId = created?.id;
-      }
-
-      if (!channelId) continue;
-
-      const [cfg] = await db
-        .select()
-        .from(streamConfigs)
-        .where(eq(streamConfigs.channelId, channelId))
-        .limit(1);
-      if (!cfg) {
-        await db.insert(streamConfigs).values({
-          channelId,
-          outputIp: seed.outputIp,
-          outputPort: seed.outputPort,
-          bitrateMbps: 5.0,
-          resolution: "1080p",
-          codec: "h264",
-          protocol: "udp",
-        });
+    if (seedMarker) {
+      console.log("[DB Init] Channels already seeded — keeping the current channel list");
+    } else {
+      const existingChannels = await db.select({ id: channels.id }).from(channels);
+      if (existingChannels.length > 0) {
+        // Database from an older version: keep its channels instead of re-seeding
+        await db.insert(appMeta).values({ key: CHANNEL_SEED_MARKER, value: "existing-db" });
+        console.log(
+          `[DB Init] Existing database: keeping ${existingChannels.length} channel(s), not seeding defaults`
+        );
+      } else {
+        for (const seed of SEED_CHANNELS) {
+          const [created] = await db
+            .insert(channels)
+            .values({
+              channelNumber: seed.channelNumber,
+              name: seed.name,
+              loopEnabled: true,
+              status: "idle",
+            })
+            .returning();
+          if (!created) continue;
+          await db.insert(streamConfigs).values({
+            channelId: created.id,
+            outputIp: seed.outputIp,
+            outputPort: seed.outputPort,
+            bitrateMbps: 5.0,
+            resolution: "1080p",
+            codec: "h264",
+            protocol: "udp",
+          });
+        }
+        await db.insert(appMeta).values({ key: CHANNEL_SEED_MARKER, value: "fresh-db" });
+        console.log(`[DB Init] Seeded ${SEED_CHANNELS.length} default channels`);
       }
     }
 
-    const seeded = await db.select().from(channels);
-    console.log(`[DB Init] Two-channel profile ready (${seeded.length} channels)`);
+    const seeded = await db.select({ id: channels.id }).from(channels);
+    console.log(`[DB Init] Channel list ready (${seeded.length} channel(s))`);
 
     // Seed default NIC config (no QAM parameters needed — DEXIN is external)
     const nicRows = await db.select().from(qamConfig).limit(1);

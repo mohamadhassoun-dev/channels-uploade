@@ -14,6 +14,11 @@ export function getDb() {
   if (!_db) {
     try {
       const client = createClient({ url: DB_PATH });
+      // WAL keeps reads working while FFmpeg stats are written every second, and
+      // busy_timeout makes a second writer wait for the lock instead of failing
+      // the whole query (the UI showed those failures as "failed to update").
+      void client.execute("PRAGMA journal_mode=WAL").catch(() => {});
+      void client.execute("PRAGMA busy_timeout=5000").catch(() => {});
       _db = drizzle(client);
     } catch (error) {
       console.warn("[Database] Failed to connect:", error);

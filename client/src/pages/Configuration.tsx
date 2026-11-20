@@ -4,13 +4,13 @@ import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
 import {
-  Wifi, Loader2, Network, RefreshCw, CheckCircle2, Server,
+  Wifi, Loader2, Network, RefreshCw, CheckCircle2, Server, Wand2,
 } from "lucide-react";
-
+import { OutputDestinationRow } from "@/components/OutputDestination";
 export default function ConfigurationPage() {
   const { data: qam, refetch: refetchQam } = trpc.nicConfig.getConfig.useQuery();
   const { data: channels } = trpc.channels.list.useQuery();
-  const { data: allConfigs } = trpc.streamConfig.listAll.useQuery();
+  const { data: allConfigs, refetch: refetchConfigs } = trpc.streamConfig.listAll.useQuery();
 
   // NIC detection
   const {
@@ -40,6 +40,26 @@ export default function ConfigurationPage() {
   const isSelected = (nic: { name: string; address: string }) =>
     selectedNic?.name === nic.name && selectedNic?.address === nic.address;
 
+  // Source address each channel is actually streaming from right now
+  const { data: liveStates } = trpc.channels.liveStates.useQuery(undefined, {
+    refetchInterval: 5000,
+  });
+  const liveFor = (channelId: number) =>
+    liveStates?.find((state) => state.channelId === channelId && state.sourceIp);
+
+  // Pick the card on the output's subnet instead of asking the operator
+  const autoSelectMut = trpc.network.autoSelect.useMutation({
+    onSuccess: (result) => {
+      setSelectedNic({ name: result.nicName, address: result.sourceIp });
+      toast.success(
+        `Auto-selected ${result.nicName} (${result.sourceIp}) — reaches ${result.matchedOutputs.join(", ") || "the modulator"}`
+      );
+      refetchQam();
+      refetchNics();
+    },
+    onError: (error) => toast.error(error.message),
+  });
+
   const getConfig = (channelId: number) =>
     allConfigs?.find((c) => c.channelId === channelId);
 
@@ -66,18 +86,31 @@ export default function ConfigurationPage() {
               </div>
             </div>
           </div>
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-8 gap-1.5 text-xs"
-            onClick={() => refetchNics()}
-            disabled={nicsLoading}
-          >
-            {nicsLoading
-              ? <Loader2 className="w-3 h-3 animate-spin" />
-              : <RefreshCw className="w-3 h-3" />}
-            Refresh
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              className="h-8 gap-1.5 text-xs"
+              onClick={() => autoSelectMut.mutate()}
+              disabled={autoSelectMut.isPending}
+            >
+              {autoSelectMut.isPending
+                ? <Loader2 className="w-3 h-3 animate-spin" />
+                : <Wand2 className="w-3 h-3" />}
+              Auto-select
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 gap-1.5 text-xs"
+              onClick={() => refetchNics()}
+              disabled={nicsLoading}
+            >
+              {nicsLoading
+                ? <Loader2 className="w-3 h-3 animate-spin" />
+                : <RefreshCw className="w-3 h-3" />}
+              Refresh
+            </Button>
+          </div>
         </div>
 
         {/* Selected NIC banner */}
@@ -115,13 +148,17 @@ export default function ConfigurationPage() {
                 const active = isSelected(nic);
                 return (
                   <button
-                    key={`${nic.name}-${nic.address}`}
+                    key={`${nic.name}-${nic.address || "noip"}`}
+                    disabled={!nic.address}
+                    title={nic.address ? undefined : "This port has no IPv4 address yet"}
                     onClick={() => {
+                      if (!nic.address) return;
                       setSelectedNic({ name: nic.name, address: nic.address });
                       selectNicMut.mutate({ nicName: nic.name, sourceIp: nic.address });
                     }}
                     className={cn(
                       "w-full flex items-center gap-4 px-4 py-3 rounded-lg border text-left transition-all duration-150",
+                      !nic.address && "opacity-60 cursor-not-allowed",
                       active
                         ? "border-primary/50 bg-primary/10 ring-1 ring-primary/30"
                         : "border-border bg-muted/30 hover:bg-muted/60 hover:border-border/80"
@@ -159,6 +196,11 @@ export default function ConfigurationPage() {
                         )}>
                           {nic.name}
                         </span>
+                        {!nic.address && (
+                          <span className="text-[10px] font-mono text-amber-500 bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/30">
+                            NO IPv4
+                          </span>
+                        )}
                         {nic.internal && (
                           <span className="text-[10px] font-mono text-muted-foreground bg-muted px-1.5 py-0.5 rounded border border-border">
                             LOOPBACK
@@ -169,18 +211,27 @@ export default function ConfigurationPage() {
                             SELECTED
                           </span>
                         )}
+                        {nic.recommended && !active && (
+                          <span className="text-[10px] font-mono text-[var(--status-active)] bg-[var(--status-active)]/10 px-1.5 py-0.5 rounded border border-current/30">
+                            RECOMMENDED
+                          </span>
+                        )}
                       </div>
                       <div className="flex items-center gap-3 mt-0.5">
                         <span className={cn(
                           "text-xs font-mono",
                           active ? "text-primary/80" : "text-muted-foreground"
                         )}>
-                          {nic.address}
+                          {nic.address || "no IPv4 address — needs a static IP"}
                         </span>
-                        <span className="text-[10px] text-muted-foreground/60">·</span>
-                        <span className="text-[10px] font-mono text-muted-foreground/70">
-                          {nic.netmask}
-                        </span>
+                        {nic.netmask && (
+                          <>
+                            <span className="text-[10px] text-muted-foreground/60">·</span>
+                            <span className="text-[10px] font-mono text-muted-foreground/70">
+                              {nic.netmask}
+                            </span>
+                          </>
+                        )}
                       </div>
                     </div>
 
@@ -222,6 +273,36 @@ export default function ConfigurationPage() {
         </div>
       </div>
 
+      {/* ─── Output Destination ──────────────────────────────────────────────────── */}
+      <div className="bg-card border border-border rounded-xl overflow-hidden">
+        <div className="flex items-center gap-3 px-5 py-4 border-b border-border">
+          <div className="w-8 h-8 rounded-lg bg-primary/10 border border-primary/20 flex items-center justify-center">
+            <Wifi className="w-4 h-4 text-primary" />
+          </div>
+          <div>
+            <div className="text-sm font-semibold">Output Destination</div>
+            <div className="text-xs text-muted-foreground">
+              Pick the network that can reach the modulator, then its input IP — destinations outside
+              every local subnet are rejected
+            </div>
+          </div>
+        </div>
+        <div className="p-5 space-y-3">
+          {(channels ?? []).length === 0 && (
+            <div className="text-center py-4 text-xs text-muted-foreground">No channels to configure</div>
+          )}
+          {(channels ?? []).map((ch) => (
+            <OutputDestinationRow
+              key={ch.id}
+              channel={ch}
+              config={getConfig(ch.id)}
+              targets={(nics ?? []).filter((nic) => !nic.internal)}
+              onSaved={() => refetchConfigs()}
+            />
+          ))}
+        </div>
+      </div>
+
       {/* ─── Stream Output Summary ───────────────────────────────────────────────── */}
       <div className="bg-card border border-border rounded-xl overflow-hidden">
         <div className="flex items-center gap-3 px-5 py-4 border-b border-border">
@@ -247,6 +328,7 @@ export default function ConfigurationPage() {
                 <th className="text-left px-4 py-2.5 text-muted-foreground font-medium">Bitrate</th>
                 <th className="text-left px-4 py-2.5 text-muted-foreground font-medium">Resolution</th>
                 <th className="text-left px-4 py-2.5 text-muted-foreground font-medium">Protocol</th>
+                <th className="text-left px-4 py-2.5 text-muted-foreground font-medium">Streaming from</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
@@ -261,6 +343,16 @@ export default function ConfigurationPage() {
                     <td className="px-4 py-2.5 font-mono text-muted-foreground">{cfg ? `${cfg.bitrateMbps} Mbps` : "—"}</td>
                     <td className="px-4 py-2.5 font-mono text-muted-foreground">{cfg?.resolution ?? "—"}</td>
                     <td className="px-4 py-2.5 font-mono text-[var(--status-active)] uppercase">{cfg?.protocol ?? "—"}</td>
+                    <td className="px-4 py-2.5 font-mono text-muted-foreground">
+                      {liveFor(ch.id) ? (
+                        <>
+                          {liveFor(ch.id)!.sourceIp}
+                          <span className="text-muted-foreground/60"> · {liveFor(ch.id)!.nicName}</span>
+                        </>
+                      ) : (
+                        "—"
+                      )}
+                    </td>
                   </tr>
                 );
               })}
@@ -285,6 +377,7 @@ export default function ConfigurationPage() {
           </div>
         )}
       </div>
+
     </div>
   );
 }

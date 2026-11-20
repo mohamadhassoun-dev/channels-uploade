@@ -1,0 +1,23 @@
+[Unit]
+Description=Playout streaming server (IPTV -> DEXIN QAM)
+Documentation=file:///home/playout/channels-uploade/deploy/playout.service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=playout
+Group=playout
+WorkingDirectory=/home/playout/channels-uploade
+# Absolute path to the Node binary: systemd has no shell PATH (nvm install here)
+ExecStart=/home/playout/.nvm/versions/node/v26.13.1/bin/node dist/index.js
+Environment=NODE_ENV=production
+Environment=PORT=3000
+Restart=always
+RestartSec=5
+# Kill FFmpeg children with the server; on start the app also reaps orphans
+KillMode=control-group
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

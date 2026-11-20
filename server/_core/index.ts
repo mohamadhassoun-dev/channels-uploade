@@ -1,10 +1,13 @@
 import "dotenv/config";
 import express from "express";
 import { createServer } from "http";
+import fs from "fs";
 import net from "net";
+import path from "path";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { registerOAuthRoutes } from "./oauth";
 import { registerStorageProxy } from "./storageProxy";
+import { registerUploadRoute } from "../uploadRoute";
 import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
@@ -30,7 +33,64 @@ async function findAvailablePort(startPort: number = 3000): Promise<number> {
   throw new Error(`No available port found starting from ${startPort}`);
 }
 
+const LOCK_FILE = path.join(process.cwd(), ".playout.lock");
+
+/**
+ * Refuse to run a second server against the same database. A stray dev server
+ * silently took port 3001 and shared playout.db, which produced lock errors on
+ * every settings write and a duplicate FFmpeg per channel.
+ */
+function acquireInstanceLock(): void {
+  const lockPid = (): number => {
+    try {
+      return Number(fs.readFileSync(LOCK_FILE, "utf8").trim());
+    } catch {
+      return Number.NaN;
+    }
+  };
+  const isAlive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "EPERM";
+    }
+  };
+
+  try {
+    fs.writeFileSync(LOCK_FILE, String(process.pid), { flag: "wx" });
+  } catch {
+    const other = lockPid();
+    if (Number.isFinite(other) && other > 0 && isAlive(other)) {
+      console.error(
+        `[Startup] Another playout server is already running (pid ${other}). ` +
+          "Refusing to start a second instance against playout.db."
+      );
+      process.exit(1);
+    }
+    fs.writeFileSync(LOCK_FILE, String(process.pid));
+  }
+
+  const release = () => {
+    try {
+      if (lockPid() === process.pid) fs.unlinkSync(LOCK_FILE);
+    } catch {
+      // Nothing to release
+    }
+  };
+  process.once("exit", release);
+  process.once("SIGTERM", () => {
+    release();
+    process.exit(0);
+  });
+  process.once("SIGINT", () => {
+    release();
+    process.exit(0);
+  });
+}
+
 async function startServer() {
+  acquireInstanceLock();
   // Initialize SQLite database and seed channels on first run
   await initDatabase();
   // Load channel state only after the tables exist. Import-time initialization
@@ -44,6 +104,8 @@ async function startServer() {
   app.use(express.urlencoded({ limit: "50mb", extended: true }));
   registerStorageProxy(app);
   registerOAuthRoutes(app);
+  // Raw-body video upload endpoint (POST /api/upload)
+  registerUploadRoute(app);
   // tRPC API
   app.use(
     "/api/trpc",

@@ -26,6 +26,10 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { getDb } from "./db";
+import { resolveFfmpegBinary, ffmpegMissingMessage } from "./ffmpeg";
+import { evaluateStreamHealth, readUdpBacklogBytes } from "./streamHealth";
+import { inSameSubnet, localTargets, resolveOutputTarget, routeDeviceFor } from "./netTargets";
+import { flushUsage, queueUsageBytes } from "./usage";
 import { channels, episodes, streamConfigs, streamLogs, qamConfig } from "../drizzle/schema";
 import { eq, asc } from "drizzle-orm";
 
@@ -41,6 +45,17 @@ export interface ChannelState {
   pid?: number;
   startedAt?: Date;
   lastError?: string;
+  /** Latest FFmpeg speed= sample (1 = realtime). */
+  speed?: number;
+  /** Cumulative bytes FFmpeg has written to the output since this run started. */
+  outputBytes?: number;
+  /** Bytes queued in the UDP send buffer (Linux only). */
+  udpBacklogBytes?: number;
+  /** Live problems derived from speed/backlog telemetry. */
+  warnings?: string[];
+  /** Address FFmpeg binds to (-localaddr) and the interface that owns it. */
+  sourceIp?: string;
+  nicName?: string;
 }
 
 interface EpisodeRow {
@@ -92,19 +107,40 @@ class StreamEngine extends EventEmitter {
   private episodeLists = new Map<number, EpisodeRow[]>();
   private restartAttempts = new Map<number, number>();
   private playlistPaths = new Map<number, string>();
+  /** Last cumulative FFmpeg size= per channel, for usage deltas. */
+  private lastSizes = new Map<number, number>();
+  private usageTimer: NodeJS.Timeout | null = null;
   private initialized = false;
 
   async init() {
     if (this.initialized) return;
     this.initialized = true;
 
+    // Fold buffered byte deltas into hourly usage buckets every 15 s.
+    if (!this.usageTimer) {
+      this.usageTimer = setInterval(() => {
+        void flushUsage();
+      }, 15_000);
+      this.usageTimer.unref?.();
+    }
+
+    // A crash or restart leaves the FFmpeg child running. It would keep
+    // streaming to the same UDP destination alongside the resumed one.
+    this.killOrphanedProcesses();
+
     const db = getDb();
     if (!db) return;
 
-    // Load current states from DB — always start idle on server restart
+    // Load current states from DB — the process map is empty, so every channel
+    // starts idle. Channels that were streaming when the previous process exited
+    // are resumed once the states are in place.
+    let resumeIds: number[] = [];
     try {
       const allChannels = await db.select().from(channels);
       for (const ch of allChannels) {
+        // "starting" means a restart killed the previous process mid-start, so
+        // the channel is still meant to be on air.
+        if (ch.status === "active" || ch.status === "starting") resumeIds.push(ch.id);
         this.states.set(ch.id, {
           channelId: ch.id,
           status: "idle",
@@ -117,6 +153,69 @@ class StreamEngine extends EventEmitter {
     } catch (e) {
       console.warn("[StreamEngine] Could not load channel states:", e);
     }
+
+    if (resumeIds.length > 0) {
+      // Not awaited: the playlist and UDP output can come up while the HTTP
+      // server is still starting.
+      void this.resumeChannels(resumeIds);
+    }
+  }
+
+  /** Restart channels that were still streaming when the server went down. */
+  private async resumeChannels(channelIds: number[]) {
+    for (const channelId of channelIds) {
+      try {
+        const result = await this.startChannel(channelId);
+        if (result.success) {
+          await this.addLog(channelId, "info", "Auto-resumed after server restart");
+        } else {
+          await this.addLog(channelId, "info", `Auto-resume skipped: ${result.message}`);
+        }
+      } catch (error) {
+        console.warn(`[StreamEngine] Auto-resume failed for channel ${channelId}:`, error);
+        await this.addLog(
+          channelId,
+          "error",
+          `Auto-resume failed: ${(error as Error).message}`
+        ).catch(() => {});
+      }
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+  }
+
+  /** Kill FFmpeg children left behind by a previous server process. */
+  private killOrphanedProcesses() {
+    if (process.platform !== "linux") return;
+
+    try {
+      for (const entry of fs.readdirSync("/proc", { withFileTypes: true })) {
+        if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
+        const pid = Number(entry.name);
+        if (pid === process.pid) continue;
+
+        try {
+          const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+          // Playlist name is app-specific: only our own playout FFmpeg matches.
+          if (!cmdline.includes("ffmpeg") || !cmdline.includes("playout_ch")) continue;
+          process.kill(pid, "SIGKILL");
+          console.log(`[StreamEngine] Killed orphaned FFmpeg process ${pid}`);
+        } catch {
+          // Process exited while scanning, or is not ours to inspect
+        }
+      }
+    } catch {
+      // /proc unavailable — nothing to clean up
+    }
+
+    try {
+      for (const file of fs.readdirSync(os.tmpdir())) {
+        if (/^playout_ch\d+\.txt$/.test(file)) {
+          fs.unlinkSync(path.join(os.tmpdir(), file));
+        }
+      }
+    } catch {
+      // Ignore temp cleanup errors
+    }
   }
 
   getState(channelId: number): ChannelState | undefined {
@@ -124,7 +223,17 @@ class StreamEngine extends EventEmitter {
   }
 
   getAllStates(): ChannelState[] {
-    return Array.from(this.states.values());
+    return Array.from(this.states.values()).map((state) => this.withHealth(state));
+  }
+
+  /** Attach live telemetry — FFmpeg speed, UDP backlog and derived warnings. */
+  private withHealth(state: ChannelState): ChannelState {
+    if (state.status !== "active" || !state.pid) {
+      return { ...state, speed: undefined, udpBacklogBytes: undefined, warnings: undefined };
+    }
+    const udpBacklogBytes = readUdpBacklogBytes(state.pid);
+    const warnings = evaluateStreamHealth({ speed: state.speed ?? null, udpBacklogBytes });
+    return { ...state, udpBacklogBytes: udpBacklogBytes ?? undefined, warnings };
   }
 
   // ─── Start Channel ────────────────────────────────────────────────────────
@@ -170,33 +279,100 @@ class StreamEngine extends EventEmitter {
 
     if (!config) return { success: false, message: "Stream config not found" };
 
+    // Refuse to start without a usable FFmpeg binary and explain how to fix it
+    // instead of failing later with an opaque "spawn ffmpeg ENOENT".
+    if (!resolveFfmpegBinary("ffmpeg")) {
+      const message = ffmpegMissingMessage("ffmpeg");
+      await this.addLog(channelId, "error", message);
+      await this.setChannelError(channelId, message);
+      return { success: false, message };
+    }
+
     // Channel-level loop switch (defaults to enabled)
     const loop = ch.loopEnabled !== false;
 
-    // Get the selected NIC source IP, but only bind to it when the address is
-    // actually assigned to this host. A saved IP from another machine must not
-    // break playout after moving the database to a new server.
+    // Pick the interface that can actually reach this channel's output. A
+    // matching local interface always wins over the saved value, so the NIC is
+    // selected automatically and a stale IP from another host cannot break
+    // playout. The saved selection is refreshed so the UI shows the real card.
     let sourceIp: string | undefined;
+    let nicName: string | undefined;
     try {
       const nicRows = await db.select().from(qamConfig).limit(1);
       const savedIp = nicRows[0]?.sourceIp?.trim();
-      if (savedIp) {
-        if (isLocalIpv4(savedIp)) {
-          sourceIp = savedIp;
-        } else {
+      let { target: local, pinned } = resolveOutputTarget(config.outputIp, savedIp ?? "");
+      // The routing table, not the saved name, decides which card carries the
+      // stream: with two ports on the destination subnet the kernel can pick the
+      // other one, and packets then leave with a source the modulator rejects.
+      if (local) {
+        const device = routeDeviceFor(config.outputIp, local.address);
+        if (device && device !== local.name) {
+          const actual = localTargets().find(
+            (entry) =>
+              entry.name === device && inSameSubnet(config.outputIp, entry.address, entry.netmask)
+          );
+          if (actual) {
+            await this.addLog(
+              channelId,
+              "warn",
+              `Kernel sends ${config.outputIp} via ${actual.name} (${actual.address}), not ${local.name} — using ${actual.name}`
+            );
+            local = actual;
+            pinned = false;
+          }
+        }
+      }
+      if (local) {
+        sourceIp = local.address;
+        nicName = local.name;
+        if (!pinned && (savedIp !== local.address || nicRows[0]?.selectedNicName !== local.name)) {
+          if (nicRows[0]) {
+            await db
+              .update(qamConfig)
+              .set({ sourceIp: local.address, selectedNicName: local.name })
+              .where(eq(qamConfig.id, nicRows[0].id));
+          }
           await this.addLog(
             channelId,
-            "warn",
-            `Configured source IP ${savedIp} is not assigned to this server — streaming without -localaddr`
+            "info",
+            `Auto-selected network interface ${local.name} (${local.address}) — only it is on the ${local.subnet} network of output ${config.outputIp}`
           );
         }
+      } else if (savedIp && isLocalIpv4(savedIp)) {
+        sourceIp = savedIp;
+        nicName = nicRows[0]?.selectedNicName?.trim() || undefined;
+        await this.addLog(
+          channelId,
+          "warn",
+          `No local interface is on the ${config.outputIp} network — falling back to saved ${savedIp} (${nicName ?? "unknown NIC"})`
+        );
+      } else if (savedIp) {
+        await this.addLog(
+          channelId,
+          "warn",
+          `Configured source IP ${savedIp} is not assigned to this server — streaming without -localaddr`
+        );
       }
     } catch {
       // nicConfig table may not exist yet, ignore
     }
 
-    // Stop any existing process for this channel
-    await this.stopChannel(channelId);
+    // FFmpeg reports a healthy stream even when the destination is routed out
+    // another interface, so flag a destination that is not on the NIC's network.
+    if (sourceIp) {
+      const sourceSubnet = sourceIp.split(".").slice(0, 3).join(".");
+      const destinationSubnet = config.outputIp.split(".").slice(0, 3).join(".");
+      if (sourceSubnet !== destinationSubnet) {
+        await this.addLog(
+          channelId,
+          "warn",
+          `Output ${config.outputIp} is not on the ${sourceSubnet}.x network of the selected NIC (${sourceIp}) — packets will leave through another interface and never reach the modulator`
+        );
+      }
+    }
+
+    // Stop any existing process for this channel (without persisting idle)
+    await this.stopChannel(channelId, false);
 
     // Reset restart counter
     this.restartAttempts.set(channelId, 0);
@@ -210,6 +386,8 @@ class StreamEngine extends EventEmitter {
       elapsedSeconds: 0,
       totalSeconds: validEps[0]?.durationSeconds ?? 0,
       startedAt: new Date(),
+      sourceIp,
+      nicName,
     };
     this.states.set(channelId, { ...state });
     this.episodeLists.set(channelId, validEps);
@@ -248,11 +426,23 @@ class StreamEngine extends EventEmitter {
       resolution: string;
       codec: string;
       protocol: string;
+      secondaryIp?: string | null;
+      secondaryPort?: number | null;
     },
     eps: EpisodeRow[],
     sourceIp: string | undefined,
     loop: boolean
   ) {
+    // Resolve the binary again for restarts: the process environment (or the
+    // bundled ffmpeg-static install) may have changed since the channel started.
+    const ffmpegPath = resolveFfmpegBinary("ffmpeg");
+    if (!ffmpegPath) {
+      const message = ffmpegMissingMessage("ffmpeg");
+      this.addLog(channelId, "error", message);
+      this.setChannelError(channelId, message);
+      return;
+    }
+
     // Write a temporary concat playlist file
     const playlistPath = path.join(os.tmpdir(), `playout_ch${channelId}.txt`);
     try {
@@ -280,14 +470,17 @@ class StreamEngine extends EventEmitter {
       config.protocol,
       sourceIp,
       true, // useConcat
-      loop
+      loop,
+      config.secondaryIp && config.secondaryPort
+        ? { ip: config.secondaryIp, port: config.secondaryPort }
+        : null
     );
 
-    this.addLog(channelId, "debug", `FFmpeg: ffmpeg ${cmd.join(" ")}`);
+    this.addLog(channelId, "debug", `FFmpeg: ${ffmpegPath} ${cmd.join(" ")}`);
 
     let proc: ChildProcess;
     try {
-      proc = spawn("ffmpeg", cmd, {
+      proc = spawn(ffmpegPath, cmd, {
         stdio: ["ignore", "pipe", "pipe"],
         detached: false,
       });
@@ -296,7 +489,7 @@ class StreamEngine extends EventEmitter {
       this.addLog(
         channelId,
         "error",
-        `Failed to spawn FFmpeg: ${msg}. Is FFmpeg installed and in PATH?`
+        `Failed to spawn FFmpeg (${ffmpegPath}): ${msg}. ${ffmpegMissingMessage("ffmpeg")}`
       );
       // Fatal: FFmpeg binary not found
       this.setChannelError(channelId, `FFmpeg not found: ${msg}`);
@@ -342,6 +535,35 @@ class StreamEngine extends EventEmitter {
     // Capture FFmpeg stderr (progress/info output)
     proc.stderr?.on("data", (data: Buffer) => {
       const line = data.toString().trim();
+      // FFmpeg reports "speed=1.02x" on its progress line. Keep the latest sample
+      // so the dashboard can flag a stream that is not paced at realtime.
+      const speedMatch = line.match(/speed=\s*([\d.]+)x/);
+      if (speedMatch) {
+        const parsed = Number(speedMatch[1]);
+        const current = this.states.get(channelId);
+        if (current && Number.isFinite(parsed) && parsed > 0) {
+          current.speed = parsed;
+          this.states.set(channelId, current);
+        }
+      }
+      // FFmpeg's stats line also reports the cumulative output size
+      // ("size=  12345kB"). Consecutive samples become the data-usage deltas;
+      // the first sample and post-restart resets count as zero.
+      const sizeMatch = line.match(/size=\s*(\d+)\s*(?:KiB|kB)/i);
+      if (sizeMatch) {
+        const total = Number(sizeMatch[1]) * 1024;
+        const previous = this.lastSizes.get(channelId);
+        this.lastSizes.set(channelId, total);
+        const current = this.states.get(channelId);
+        if (current) {
+          current.outputBytes = total;
+          this.states.set(channelId, current);
+        }
+        if (previous !== undefined && total > previous) {
+          queueUsageBytes(channelId, total - previous);
+        }
+      }
+
       // Only log important lines to avoid flooding
       if (
         line.includes("Error") ||
@@ -450,7 +672,10 @@ class StreamEngine extends EventEmitter {
 
   // ─── Stop Channel ─────────────────────────────────────────────────────────
 
-  async stopChannel(channelId: number): Promise<{ success: boolean; message: string }> {
+  /** `persistIdle=false` is used by startChannel, whose internal stop must not
+   *  write "idle" over the row it is about to mark "starting" — a restart in
+   *  between those two writes otherwise left the channel idle. */
+  async stopChannel(channelId: number, persistIdle = true): Promise<{ success: boolean; message: string }> {
     const db = getDb();
 
     // Clear progress timer
@@ -484,6 +709,8 @@ class StreamEngine extends EventEmitter {
 
     // Reset restart counter
     this.restartAttempts.delete(channelId);
+    this.lastSizes.delete(channelId);
+    await flushUsage();
 
     const newState: ChannelState = {
       channelId,
@@ -496,7 +723,7 @@ class StreamEngine extends EventEmitter {
     };
     this.states.set(channelId, newState);
 
-    if (db) {
+    if (db && persistIdle) {
       await db
         .update(channels)
         .set({
@@ -659,7 +886,8 @@ class StreamEngine extends EventEmitter {
     protocol: string,
     sourceIp?: string,
     useConcat = false,
-    loop = true
+    loop = true,
+    secondary?: { ip: string; port: number } | null
   ): string[] {
     const resMap: Record<string, string> = {
       "1080p": "1920x1080",
@@ -678,6 +906,9 @@ class StreamEngine extends EventEmitter {
     const args: string[] = [];
 
     if (useConcat) {
+      // Pace the concat input at real time. Without -re FFmpeg encodes as fast as
+      // the CPU allows (measured 9x) and floods the modulator far above -muxrate.
+      args.push("-re");
       // Seamless loop via concat demuxer — every episode plays back-to-back
       args.push("-f", "concat", "-safe", "0");
       if (loop) {
@@ -699,6 +930,11 @@ class StreamEngine extends EventEmitter {
       "-bufsize", `${bitrateK * 2}k`,   // Buffer size
       "-s", size,               // Resolution
       "-preset", "ultrafast",   // Fastest encoding (sacrifice quality for speed)
+      // Bound the encoder's thread pool. x264 otherwise sizes it for the whole
+      // host (~1.5 cores × 32 here) per stream; measured on this box, 8 threads
+      // keeps 5.45× realtime per stream versus 5.58× unbounded, so the cap costs
+      // nothing and stops concurrent channels from oversubscribing the CPU.
+      "-threads", "8",
       "-r", "25",               // Output framerate (25 fps)
       "-g", "50",               // GOP size (2 seconds at 25fps)
       "-c:a", "libmp3lame",     // MP3 audio codec (better VLC compatibility)
@@ -714,7 +950,14 @@ class StreamEngine extends EventEmitter {
       args.push("-localaddr", sourceIp);
     }
 
-    args.push(url);
+    if (secondary && secondary.ip.trim() !== "") {
+      // One encode, two destinations: tee duplicates the same mux to both UDP
+      // targets. Each destination must be a separate tee slave.
+      const secondaryUrl = `udp://${secondary.ip}:${secondary.port}`;
+      args.push("-map", "0", "-f", "tee", `[f=mpegts]${url}|[f=mpegts]${secondaryUrl}`);
+    } else {
+      args.push(url);
+    }
     return args;
   }
 

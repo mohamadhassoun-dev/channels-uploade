@@ -67,6 +67,8 @@ export const streamConfigs = sqliteTable("stream_configs", {
   resolution: text("resolution", { enum: ["1080p", "720p", "SD"] }).notNull().default("1080p"),
   codec: text("codec").notNull().default("h264"),
   protocol: text("protocol", { enum: ["rtp", "udp"] }).notNull().default("udp"),
+  secondaryIp: text("secondaryIp"),
+  secondaryPort: integer("secondaryPort"),
   createdAt: text("createdAt").default(sql`(datetime('now'))`).notNull(),
   updatedAt: text("updatedAt").default(sql`(datetime('now'))`).notNull(),
 });
@@ -82,9 +84,15 @@ export const qamConfig = sqliteTable("qam_config", {
   modulation: text("modulation", { enum: ["QAM64", "QAM128", "QAM256"] }).notNull().default("QAM256"),
   deviceIp: text("deviceIp").default("192.168.1.1"),
   devicePort: integer("devicePort").default(80),
+  // Modulator management login, only used to read input lock state
+  deviceUser: text("deviceUser"),
+  devicePassword: text("devicePassword"),
   notes: text("notes"),
   sourceIp: text("sourceIp").default(""),
   selectedNicName: text("selectedNicName").default(""),
+  // Modulator capacity: input (mux) slots and QAM carrier slots
+  inputSlots: integer("inputSlots").notNull().default(32),
+  outputSlots: integer("outputSlots").notNull().default(32),
   updatedAt: text("updatedAt").default(sql`(datetime('now'))`).notNull(),
 });
 
@@ -113,3 +121,48 @@ export const streamLogs = sqliteTable("stream_logs", {
 
 export type StreamLog = typeof streamLogs.$inferSelect;
 export type InsertStreamLog = typeof streamLogs.$inferInsert;
+
+// ─── Playlist Conversion Jobs ────────────────────────────────────────────────
+// One row per channel, so progress is still readable after a server restart.
+export const conversionJobs = sqliteTable("conversion_jobs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  channelId: integer("channelId").notNull().unique(),
+  running: integer("running", { mode: "boolean" }).default(false).notNull(),
+  total: integer("total").default(0).notNull(),
+  done: integer("done").default(0).notNull(),
+  converted: integer("converted").default(0).notNull(),
+  already: integer("already").default(0).notNull(),
+  failed: integer("failed").default(0).notNull(),
+  currentEpisodeId: integer("currentEpisodeId"),
+  currentFilename: text("currentFilename"),
+  currentPercent: integer("currentPercent").default(0).notNull(),
+  /** JSON array of per-episode states: [{ episodeId, state }] */
+  items: text("items").default("[]").notNull(),
+  interrupted: integer("interrupted", { mode: "boolean" }).default(false).notNull(),
+  startedAt: text("startedAt"),
+  finishedAt: text("finishedAt"),
+  updatedAt: text("updatedAt").default(sql`(datetime('now'))`).notNull(),
+});
+
+export type ConversionJobRow = typeof conversionJobs.$inferSelect;
+
+// ─── Data Usage ──────────────────────────────────────────────────────────────
+// One row per channel per clock hour (UTC), fed by FFmpeg's cumulative size=.
+export const usageHourly = sqliteTable("usage_hourly", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  channelId: integer("channelId").notNull(),
+  hour: text("hour").notNull(),
+  bytes: integer("bytes").default(0).notNull(),
+});
+
+export type UsageHourlyRow = typeof usageHourly.$inferSelect;
+
+// ─── App Metadata ────────────────────────────────────────────────────────────
+// Small key/value store for one-time migrations and startup decisions.
+export const appMeta = sqliteTable("app_meta", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+  updatedAt: text("updatedAt").default(sql`(datetime('now'))`).notNull(),
+});
+
+export type AppMetaRow = typeof appMeta.$inferSelect;

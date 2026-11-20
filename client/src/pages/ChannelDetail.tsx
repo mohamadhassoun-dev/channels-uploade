@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useParams, Link } from "wouter";
 import { trpc } from "@/lib/trpc";
 import { cn } from "@/lib/utils";
@@ -8,12 +8,13 @@ import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
+import { OutputDestinationRow } from "@/components/OutputDestination";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "sonner";
 import {
   ArrowLeft, Play, Square, RefreshCw, Film, FolderOpen,
   Plus, Trash2, GripVertical, Settings, Wifi, Clock,
-  Loader2, AlertCircle, Code, ChevronUp, ChevronDown,
+  Loader2, AlertCircle, Code, ChevronUp, ChevronDown, Upload,
 } from "lucide-react";
 
 export default function ChannelDetailPage() {
@@ -26,8 +27,15 @@ export default function ChannelDetailPage() {
     { refetchInterval: 2000 }
   );
   const { data: eps, refetch: refetchEps } = trpc.episodes.list.useQuery({ channelId });
+  const { data: liveStates } = trpc.channels.liveStates.useQuery(undefined, {
+    refetchInterval: 2000,
+  });
+  const warnings = liveStates?.find((s) => s.channelId === channelId)?.warnings ?? [];
   const { data: config } = trpc.streamConfig.get.useQuery({ channelId });
   const { data: ffmpegCmd } = trpc.streamConfig.getFfmpegCommand.useQuery({ channelId });
+  const { data: nics } = trpc.network.listInterfaces.useQuery(undefined, {
+    refetchOnWindowFocus: false,
+  });
 
   // Episode form
   const [newFilename, setNewFilename] = useState("");
@@ -36,9 +44,12 @@ export default function ChannelDetailPage() {
   const [folderPath, setFolderPath] = useState(channel?.folderPath ?? "");
   const [scanPath, setScanPath] = useState("");
   const [scanning, setScanning] = useState(false);
+  // Video upload state (any container FFmpeg can decode)
+  const [uploading, setUploading] = useState<{ name: string; pct: number; preparing: boolean } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Stream config form
-  const [outputIp, setOutputIp] = useState(config?.outputIp ?? "192.168.0.101");
+  const [outputIp, setOutputIp] = useState(config?.outputIp ?? "169.254.95.118");
   const [outputPort, setOutputPort] = useState(config?.outputPort ?? 1234);
   const [bitrate, setBitrate] = useState(config?.bitrateMbps ?? 5);
   const [resolution, setResolution] = useState<"1080p" | "720p" | "SD">(config?.resolution ?? "1080p");
@@ -47,7 +58,7 @@ export default function ChannelDetailPage() {
   // Sync form state when config data loads from server
   useEffect(() => {
     if (config) {
-      setOutputIp(config.outputIp ?? "192.168.0.101");
+      setOutputIp(config.outputIp ?? "169.254.95.118");
       setOutputPort(config.outputPort ?? 1234);
       setBitrate(config.bitrateMbps ?? 5);
       setResolution(config.resolution ?? "1080p");
@@ -89,7 +100,7 @@ export default function ChannelDetailPage() {
   const importFromFolderMut = trpc.episodes.importFromFolder.useMutation({
     onSuccess: (r) => {
       if (r.added === 0 && r.total === 0) {
-        toast.info("No MP4/MXF files found in folder");
+        toast.info("No video files found in folder");
       } else if (r.added === 0) {
         toast.info(`All ${r.total} files already in playlist — nothing new to add`);
       } else if (r.skipped > 0) {
@@ -101,6 +112,54 @@ export default function ChannelDetailPage() {
     },
     onError: (e) => toast.error(e.message),
   });
+  // Background playlist conversion: poll the job, report once it finishes
+  const [converting, setConverting] = useState(false);
+  const conversionReported = useRef(false);
+  // Poll while a job runs; a job persisted by an earlier process shows up after a reload
+  const { data: convStatus } = trpc.episodes.conversionStatus.useQuery(
+    { channelId },
+    { refetchInterval: converting ? 1500 : false }
+  );
+  useEffect(() => {
+    if (convStatus?.running && !converting) setConverting(true);
+  }, [convStatus?.running, converting]);
+  // Per-episode conversion state so each row can show its own progress
+  const convItems = new Map(
+    (convStatus?.items ?? []).map((item) => [item.episodeId, item] as const)
+  );
+  const convertAllMut = trpc.episodes.convertAll.useMutation({
+    onMutate: () => {
+      conversionReported.current = false;
+    },
+    onSuccess: (r) => {
+      if (!r.started) {
+        toast.info("Playlist is empty — nothing to convert");
+        return;
+      }
+      setConverting(true);
+      toast.info(
+        `Converting ${r.total} episode${r.total > 1 ? "s" : ""} in the background — progress is in the Logs`
+      );
+    },
+    onError: (e) => toast.error(e.message),
+  });
+  useEffect(() => {
+    if (!converting || !convStatus || convStatus.running) return;
+    if (conversionReported.current) return;
+    conversionReported.current = true;
+    setConverting(false);
+    refetchEps();
+    const parts: string[] = [];
+    if (convStatus.converted > 0) parts.push(`${convStatus.converted} converted to H.264`);
+    if (convStatus.already > 0) parts.push(`${convStatus.already} already playable`);
+    if (parts.length > 0) toast.success(parts.join(" · "));
+    if (convStatus.failed > 0) {
+      toast.error(`${convStatus.failed} episode${convStatus.failed > 1 ? "s" : ""} failed — check the logs`);
+    }
+    if (convStatus.converted > 0 && channel?.status === "active") {
+      toast.info("Restart the channel to stream the converted files");
+    }
+  }, [converting, convStatus, channel?.status, refetchEps]);
   const { refetch: scanFolder } = trpc.folderScan.list.useQuery(
     { folderPath: scanPath },
     { enabled: false }
@@ -117,6 +176,60 @@ export default function ChannelDetailPage() {
     if (target < 0 || target >= newOrder.length) return;
     [newOrder[index], newOrder[target]] = [newOrder[target]!, newOrder[index]!];
     reorderMut.mutate({ channelId, orderedIds: newOrder.map((e) => e.id) });
+  };
+
+  const uploadVideos = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const list = Array.from(files);
+    let uploaded = 0;
+
+    for (const file of list) {
+      setUploading({ name: file.name, pct: 0, preparing: false });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open(
+            "POST",
+            `/api/upload?channelId=${channelId}&filename=${encodeURIComponent(file.name)}`
+          );
+          xhr.setRequestHeader("Content-Type", "application/octet-stream");
+          xhr.upload.onprogress = (event) => {
+            if (!event.lengthComputable) return;
+            const pct = Math.round((event.loaded / event.total) * 100);
+            // 100% transferred: the server is still converting the file
+            setUploading({ name: file.name, pct, preparing: pct >= 100 });
+          };
+          xhr.onload = () => {
+            if (xhr.status >= 200 && xhr.status < 300) {
+              resolve();
+              return;
+            }
+            let message = `Upload failed (${xhr.status})`;
+            try {
+              const body = JSON.parse(xhr.responseText) as { error?: string };
+              message = body.error ?? message;
+            } catch {
+              // keep default message
+            }
+            reject(new Error(message));
+          };
+          xhr.onerror = () => reject(new Error("Upload failed — is the server reachable?"));
+          xhr.send(file);
+        });
+        uploaded += 1;
+      } catch (error) {
+        toast.error(`${file.name}: ${(error as Error).message}`);
+      }
+    }
+
+    setUploading(null);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+    if (uploaded > 0) {
+      toast.success(
+        uploaded === 1 ? "Video uploaded — ready to play" : `${uploaded} videos uploaded`
+      );
+      refetchEps();
+    }
   };
 
   const progress =
@@ -225,6 +338,23 @@ export default function ChannelDetailPage() {
         </div>
       </div>
 
+      {/* Live health — pacing and network backpressure */}
+      {isActive && warnings.length > 0 && (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 mb-6">
+          <div className="flex items-center gap-1.5 mb-1 text-xs font-medium text-amber-700">
+            <AlertCircle className="w-3.5 h-3.5" />
+            Stream health
+          </div>
+          <ul className="space-y-0.5">
+            {warnings.map((w) => (
+              <li key={w} className="text-xs text-amber-700/90">
+                {w}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {/* Tabs */}
       <Tabs defaultValue="episodes">
         <TabsList className="bg-muted/50 border border-border mb-4">
@@ -288,7 +418,7 @@ export default function ChannelDetailPage() {
                     if (result.data && result.data.length > 0) {
                       await addBatchMut.mutateAsync({ channelId, files: result.data });
                     } else {
-                      toast.info("No MP4/MXF files found in folder");
+                      toast.info("No video files found in folder");
                     }
                   }}>
                   {addBatchMut.isPending
@@ -313,19 +443,46 @@ export default function ChannelDetailPage() {
               <div className="flex items-center justify-between px-4 py-3 border-b border-border">
                 <span className="text-sm font-medium">Episodes ({eps?.length ?? 0})</span>
                 {eps && eps.length > 0 && (
-                  <Button size="sm" variant="outline"
-                    className="text-xs h-7 text-muted-foreground hover:text-[var(--status-error)] hover:border-[var(--status-error)]/40"
-                    disabled={clearAllMut.isPending}
-                    onClick={() => {
-                      if (confirm(`Delete all ${eps.length} episodes? This cannot be undone.`)) {
-                        clearAllMut.mutate({ channelId });
-                      }
-                    }}>
-                    {clearAllMut.isPending ? <Loader2 className="w-3 h-3 animate-spin" /> : <Trash2 className="w-3 h-3" />}
-                    Clear All
-                  </Button>
+                  <div className="flex items-center gap-2">
+                    {/* One-time cleanup: convert episodes imported before auto-conversion */}
+                    <Button size="sm" variant="outline"
+                      className="text-xs h-7 gap-1 text-muted-foreground hover:text-primary hover:border-primary/40"
+                      title="Convert episodes that are not H.264/AAC into playout-safe copies"
+                      disabled={convertAllMut.isPending || converting}
+                      onClick={() => convertAllMut.mutate({ channelId })}>
+                      {(convertAllMut.isPending || converting)
+                        ? <Loader2 className="w-3 h-3 animate-spin" />
+                        : <RefreshCw className="w-3 h-3" />}
+                      {converting && convStatus?.total
+                        ? `Converting ${convStatus.done}/${convStatus.total}`
+                        : converting
+                          ? "Converting…"
+                          : "Make Playlist-Safe"}
+                    </Button>
+                    <Button size="sm" variant="outline"
+                      className="text-xs h-7 text-muted-foreground hover:text-[var(--status-error)] hover:border-[var(--status-error)]/40"
+                      disabled={clearAllMut.isPending}
+                      onClick={() => {
+                        if (confirm(`Delete all ${eps.length} episodes? This cannot be undone.`)) {
+                          clearAllMut.mutate({ channelId });
+                        }
+                      }}>
+                      {clearAllMut.isPending ? <Loader2 className="w-3 h-3 animate-spin" /> : <Trash2 className="w-3 h-3" />}
+                      Clear All
+                    </Button>
+                  </div>
                 )}
               </div>
+              {convStatus?.interrupted && !convStatus.running && (
+                <div className="px-4 py-2 border-b border-border text-[10px] text-[var(--status-error)] flex items-center gap-1.5">
+                  <AlertCircle className="w-3 h-3 shrink-0" />
+                  <span>
+                    Last conversion was interrupted by a server restart
+                    {convStatus.total > 0 ? ` (${convStatus.done}/${convStatus.total} finished)` : ""} — run
+                    Make Playlist-Safe again to resume.
+                  </span>
+                </div>
+              )}
               {eps && eps.length > 0 ? (
                 <div className="divide-y divide-border">
                   {eps.map((ep, i) => (
@@ -344,8 +501,43 @@ export default function ChannelDetailPage() {
                         {i + 1}
                       </div>
                       <div className="flex-1 min-w-0">
-                        <div className="text-xs font-medium text-foreground truncate">{ep.filename}</div>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <div className="text-xs font-medium text-foreground truncate">{ep.filename}</div>
+                          {/* Episodes pointing at a .playout copy were converted for the concat playlist */}
+                          {/\.playout[\\/]/.test(ep.filePath) && (
+                            <Badge
+                              variant="outline"
+                              className="text-[9px] px-1 py-0 h-4 shrink-0 font-normal border-primary/40 text-primary/80"
+                              title="Converted to H.264/AAC for the concat playlist">
+                              Converted
+                            </Badge>
+                          )}
+                        </div>
                         <div className="text-[10px] text-muted-foreground font-mono truncate">{ep.filePath}</div>
+                        {convItems.get(ep.id)?.state === "converting" && (
+                          <div className="flex items-center gap-2 mt-1 max-w-sm">
+                            <Progress
+                              value={convStatus?.currentPercent ?? 0}
+                              className="h-1 flex-1 bg-muted"
+                            />
+                            <span className="text-[9px] font-mono text-primary/80 shrink-0">
+                              converting {convStatus?.currentPercent ?? 0}%
+                            </span>
+                          </div>
+                        )}
+                        {convItems.get(ep.id)?.state === "pending" && convStatus?.running && (
+                          <div className="text-[9px] text-muted-foreground mt-0.5">queued</div>
+                        )}
+                        {convItems.get(ep.id)?.state === "failed" && (
+                          <div className="text-[9px] text-[var(--status-error)] mt-0.5">
+                            Conversion failed — see the logs
+                          </div>
+                        )}
+                        {convItems.get(ep.id)?.state === "interrupted" && (
+                          <div className="text-[9px] text-[var(--status-error)] mt-0.5">
+                            Interrupted by restart — rerun Make Playlist-Safe
+                          </div>
+                        )}
                       </div>
                       <div className="text-xs text-muted-foreground font-mono shrink-0 flex items-center gap-1">
                         <Clock className="w-3 h-3" />
@@ -373,6 +565,48 @@ export default function ChannelDetailPage() {
               <div className="flex items-center gap-2 mb-3">
                 <Plus className="w-4 h-4 text-primary/70" />
                 <span className="text-sm font-medium">Add Episode</span>
+              </div>
+
+              {/* Direct video upload — any container FFmpeg can decode */}
+              <div className="rounded-lg border border-dashed border-border bg-muted/20 p-4 mb-3">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="video/*,.mkv,.mxf,.m2ts,.mts,.ts,.mpg,.vob,.flv,.wmv,.avi,.divx"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => void uploadVideos(e.target.files)}
+                />
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium">Upload videos</div>
+                    <div className="text-[10px] text-muted-foreground">
+                      MP4, MOV, MKV, AVI, MXF, TS and other formats — converted automatically for playout
+                    </div>
+                  </div>
+                  <Button
+                    size="sm"
+                    className="gap-1.5 shrink-0"
+                    disabled={!!uploading}
+                    onClick={() => fileInputRef.current?.click()}>
+                    {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                    Choose Files
+                  </Button>
+                </div>
+                {uploading && (
+                  <div className="mt-3">
+                    <div className="flex justify-between gap-2 text-[10px] text-muted-foreground mb-1">
+                      <span className="truncate">{uploading.name}</span>
+                      <span className="font-mono shrink-0">
+                        {uploading.preparing ? "converting…" : `${uploading.pct}%`}
+                      </span>
+                    </div>
+                    <Progress
+                      value={uploading.preparing ? 100 : uploading.pct}
+                      className="h-1.5 bg-muted"
+                    />
+                  </div>
+                )}
               </div>
               <div className="grid grid-cols-2 gap-2 mb-2">
                 <div>
@@ -403,13 +637,34 @@ export default function ChannelDetailPage() {
 
         {/* Stream config tab */}
         <TabsContent value="stream">
+          {/* Output destination check: pick a reachable network and prove delivery */}
+          {channel && (
+            <div className="bg-card border border-border rounded-xl p-5 mb-4">
+              <div className="flex items-center gap-2 mb-3">
+                <Wifi className="w-4 h-4 text-primary/70" />
+                <span className="text-sm font-medium">Output Destination</span>
+              </div>
+              <OutputDestinationRow
+                channel={channel}
+                config={config ?? undefined}
+                targets={(nics ?? []).filter((nic) => !nic.internal)}
+                onSaved={() => utils.streamConfig.get.invalidate({ channelId })}
+              />
+              <p className="text-[10px] text-muted-foreground mt-2">
+                Only destinations on a local interface's network can be saved — otherwise the stream
+                leaves through another interface and never reaches the modulator.
+              </p>
+            </div>
+          )}
+          
+
           <div className="bg-card border border-border rounded-xl p-5">
             <div className="grid grid-cols-2 gap-4">
               <div>
                 <Label className="text-xs text-muted-foreground mb-1.5 block">Output IP Address</Label>
                 <Input value={outputIp} onChange={(e) => setOutputIp(e.target.value)}
-                  placeholder="192.168.0.101" className="font-mono text-sm bg-muted border-border" />
-                <p className="text-[10px] text-muted-foreground mt-1">Each channel needs its own destination IP:port for its DEXIN input</p>
+                  placeholder="169.254.95.118" className="font-mono text-sm bg-muted border-border" />
+                <p className="text-[10px] text-muted-foreground mt-1">Each channel needs its own destination IP:port for the modulator input</p>
               </div>
               <div>
                 <Label className="text-xs text-muted-foreground mb-1.5 block">Output Port</Label>
