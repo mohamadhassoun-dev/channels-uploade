@@ -28,7 +28,13 @@ import * as path from "path";
 import { getDb } from "./db";
 import { resolveFfmpegBinary, ffmpegMissingMessage } from "./ffmpeg";
 import { evaluateStreamHealth, readUdpBacklogBytes } from "./streamHealth";
-import { inSameSubnet, localTargets, resolveOutputTarget, routeDeviceFor } from "./netTargets";
+import {
+  inSameSubnet,
+  isMulticastIpv4,
+  localTargets,
+  resolveOutputTarget,
+  routeDeviceFor,
+} from "./netTargets";
 import { flushUsage, queueUsageBytes } from "./usage";
 import { channels, episodes, streamConfigs, streamLogs, qamConfig } from "../drizzle/schema";
 import { eq, asc } from "drizzle-orm";
@@ -279,6 +285,15 @@ class StreamEngine extends EventEmitter {
 
     if (!config) return { success: false, message: "Stream config not found" };
 
+    // Without a destination FFmpeg would send to "udp://:0" and the operator
+    // would see a healthy process that reaches nothing.
+    if (!config.outputIp?.trim() || !config.outputPort) {
+      const message =
+        "No output destination set. Plug in the modulator, then pick its IP and port under Configuration → Output Destination.";
+      await this.addLog(channelId, "warn", message);
+      return { success: false, message };
+    }
+
     // Refuse to start without a usable FFmpeg binary and explain how to fix it
     // instead of failing later with an opaque "spawn ffmpeg ENOENT".
     if (!resolveFfmpegBinary("ffmpeg")) {
@@ -300,7 +315,17 @@ class StreamEngine extends EventEmitter {
     try {
       const nicRows = await db.select().from(qamConfig).limit(1);
       const savedIp = nicRows[0]?.sourceIp?.trim();
-      let { target: local, pinned } = resolveOutputTarget(config.outputIp, savedIp ?? "");
+      // A multicast destination has no subnet to match, so keep the selected
+      // card (or the first built-in one) as the source of the stream.
+      const multicast = isMulticastIpv4(config.outputIp);
+      let { target: local, pinned } = multicast
+        ? {
+            target:
+              (savedIp ? localTargets().find((entry) => entry.address === savedIp) : undefined) ??
+              localTargets()[0],
+            pinned: false,
+          }
+        : resolveOutputTarget(config.outputIp, savedIp ?? "");
       // The routing table, not the saved name, decides which card carries the
       // stream: with two ports on the destination subnet the kernel can pick the
       // other one, and packets then leave with a source the modulator rejects.
@@ -359,7 +384,7 @@ class StreamEngine extends EventEmitter {
 
     // FFmpeg reports a healthy stream even when the destination is routed out
     // another interface, so flag a destination that is not on the NIC's network.
-    if (sourceIp) {
+    if (sourceIp && !isMulticastIpv4(config.outputIp)) {
       const sourceSubnet = sourceIp.split(".").slice(0, 3).join(".");
       const destinationSubnet = config.outputIp.split(".").slice(0, 3).join(".");
       if (sourceSubnet !== destinationSubnet) {
@@ -950,13 +975,17 @@ class StreamEngine extends EventEmitter {
       args.push("-localaddr", sourceIp);
     }
 
+    // 7 × 188-byte TS packets per datagram (1316 bytes). FFmpeg's default 1472
+    // exceeds VLC's receive buffer, which then reports "packet truncated
+    // (MTU was 1316)" and loses data; 1316 is also the DVB norm.
     if (secondary && secondary.ip.trim() !== "") {
       // One encode, two destinations: tee duplicates the same mux to both UDP
       // targets. Each destination must be a separate tee slave.
-      const secondaryUrl = `udp://${secondary.ip}:${secondary.port}`;
-      args.push("-map", "0", "-f", "tee", `[f=mpegts]${url}|[f=mpegts]${secondaryUrl}`);
+      const primaryUrl = `udp://${outputIp}:${outputPort}?pkt_size=1316`;
+      const secondaryUrl = `udp://${secondary.ip}:${secondary.port}?pkt_size=1316`;
+      args.push("-map", "0", "-f", "tee", `[f=mpegts]${primaryUrl}|[f=mpegts]${secondaryUrl}`);
     } else {
-      args.push(url);
+      args.push("-pkt_size", "1316", url);
     }
     return args;
   }

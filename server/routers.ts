@@ -29,8 +29,11 @@ import {
   subnetLabel,
   targetForOutputs,
   unreachableMessage,
+  isUsbInterface,
+  isMulticastIpv4,
 } from "./netTargets";
 import { runOutputTest } from "./outputTest";
+import { discoverModulators } from "./outputDiscovery";
 import { readSystemStats, getMetricHistory } from "./systemInfo";
 import { usageSummary } from "./usage";
 
@@ -750,11 +753,12 @@ export const appRouter = router({
         if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
         const { channelId, ...data } = input;
         // Refuse a destination that no interface on this host can deliver to:
-        // FFmpeg would still stream happily out the wrong NIC.
-        if (data.outputIp && !findLocalTarget(data.outputIp)) {
+        // FFmpeg would still stream happily out the wrong NIC. Multicast groups
+        // are the exception: they carry no subnet, so any LAN player can join.
+        if (data.outputIp && !isMulticastIpv4(data.outputIp) && !findLocalTarget(data.outputIp)) {
           throw new TRPCError({ code: "BAD_REQUEST", message: unreachableMessage(data.outputIp) });
         }
-        if (data.secondaryIp && !findLocalTarget(data.secondaryIp)) {
+        if (data.secondaryIp && !isMulticastIpv4(data.secondaryIp) && !findLocalTarget(data.secondaryIp)) {
           throw new TRPCError({ code: "BAD_REQUEST", message: unreachableMessage(data.secondaryIp) });
         }
         const existing = await db
@@ -817,6 +821,32 @@ export const appRouter = router({
         );
         return result;
       }),
+
+    // Stop every stream and blank every destination, so no channel claims an
+    // output until the modulator is plugged in and its IP is picked again.
+    clearAll: publicProcedure.mutation(async () => {
+      const db = getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
+      const configs = await db.select().from(streamConfigs);
+      for (const config of configs) {
+        try {
+          await streamEngine.stopChannel(config.channelId);
+        } catch {
+          // A channel that is already idle needs no stop
+        }
+      }
+      await db
+        .update(streamConfigs)
+        .set({ outputIp: "", outputPort: 0, secondaryIp: null, secondaryPort: null });
+      for (const config of configs) {
+        await streamEngine.addLog(
+          config.channelId,
+          "info",
+          "Output destination cleared — pick the modulator IP and port again"
+        );
+      }
+      return { cleared: configs.length };
+    }),
 
     listAll: publicProcedure.query(async () => {
       const db = getDb();
@@ -916,6 +946,7 @@ export const appRouter = router({
         subnet: string;
         recommended: boolean;
         reachable: boolean;
+        usb: boolean;
       }> = [];
 
       for (const [name, addrs] of Object.entries(nets)) {
@@ -933,6 +964,7 @@ export const appRouter = router({
               subnet: subnetLabel(addr.address, addr.netmask),
               recommended: recommended?.name === name && recommended?.address === addr.address,
               reachable: outputIps.some((ip) => inSameSubnet(ip, addr.address, addr.netmask)),
+              usb: isUsbInterface(name),
             });
           }
         }
@@ -973,16 +1005,23 @@ export const appRouter = router({
           subnet: "",
           recommended: false,
           reachable: false,
+          usb: isUsbInterface(name),
         });
       }
 
-      // Sort: non-internal first, then by name
+      // Sort: the built-in card first, then USB adapters, loopback last
       return result.sort((a, b) => {
         if (a.internal !== b.internal) return a.internal ? 1 : -1;
+        if (a.usb !== b.usb) return a.usb ? 1 : -1;
         if (a.recommended !== b.recommended) return a.recommended ? -1 : 1;
         return a.name.localeCompare(b.name);
       });
     }),
+
+    // Sweep the network of every local interface and return the devices that
+    // answered, so the modulator can be picked from a list after it is plugged
+    // in instead of typing an address from memory.
+    discover: publicProcedure.mutation(async () => discoverModulators()),
 
     // Pick and persist the interface that can actually reach the configured
     // stream outputs — no manual selection needed.
@@ -1058,6 +1097,17 @@ export const appRouter = router({
       .mutation(async ({ input }) => {
         const db = getDb();
         if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
+
+        // Output runs over the built-in PCI card only, so a USB dongle cannot
+        // become the interface every stream depends on.
+        if (isUsbInterface(input.nicName)) {
+          throw new TRPCError({
+            code: "PRECONDITION_FAILED",
+            message:
+              `${input.nicName} is a USB network adapter — outputs use the built-in PCI network card. ` +
+              `Select that card instead.`,
+          });
+        }
 
         // A card can hold an address on the modulator's subnet while its cable
         // reaches nothing, or while a second card on that subnet owns the

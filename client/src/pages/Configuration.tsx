@@ -7,6 +7,7 @@ import {
   Wifi, Loader2, Network, RefreshCw, CheckCircle2, Server, Wand2,
 } from "lucide-react";
 import { OutputDestinationRow } from "@/components/OutputDestination";
+import { ModulatorFinder } from "@/components/ModulatorFinder";
 export default function ConfigurationPage() {
   const { data: qam, refetch: refetchQam } = trpc.nicConfig.getConfig.useQuery();
   const { data: channels } = trpc.channels.list.useQuery();
@@ -149,16 +150,22 @@ export default function ConfigurationPage() {
                 return (
                   <button
                     key={`${nic.name}-${nic.address || "noip"}`}
-                    disabled={!nic.address}
-                    title={nic.address ? undefined : "This port has no IPv4 address yet"}
+                    disabled={!nic.address || nic.usb}
+                    title={
+                      nic.usb
+                        ? "USB network adapter — outputs use the built-in PCI card only"
+                        : nic.address
+                          ? undefined
+                          : "This port has no IPv4 address yet"
+                    }
                     onClick={() => {
-                      if (!nic.address) return;
+                      if (!nic.address || nic.usb) return;
                       setSelectedNic({ name: nic.name, address: nic.address });
                       selectNicMut.mutate({ nicName: nic.name, sourceIp: nic.address });
                     }}
                     className={cn(
                       "w-full flex items-center gap-4 px-4 py-3 rounded-lg border text-left transition-all duration-150",
-                      !nic.address && "opacity-60 cursor-not-allowed",
+                      (!nic.address || nic.usb) && "opacity-60 cursor-not-allowed",
                       active
                         ? "border-primary/50 bg-primary/10 ring-1 ring-primary/30"
                         : "border-border bg-muted/30 hover:bg-muted/60 hover:border-border/80"
@@ -206,6 +213,11 @@ export default function ConfigurationPage() {
                             LOOPBACK
                           </span>
                         )}
+                        {nic.usb && (
+                          <span className="text-[10px] font-mono text-muted-foreground bg-muted px-1.5 py-0.5 rounded border border-border">
+                            USB · NOT USED
+                          </span>
+                        )}
                         {active && (
                           <span className="text-[10px] font-mono text-primary bg-primary/10 px-1.5 py-0.5 rounded border border-primary/25">
                             SELECTED
@@ -245,14 +257,14 @@ export default function ConfigurationPage() {
                       </div>
                     </div>
 
-                    {/* IPv4 badge */}
+                    {/* Transport badge */}
                     <div className={cn(
                       "text-[10px] font-mono px-2 py-1 rounded border shrink-0",
                       active
                         ? "text-primary bg-primary/10 border-primary/25"
                         : "text-muted-foreground bg-muted border-border"
                     )}>
-                      IPv4
+                      {nic.usb ? "USB" : "PCI"}
                     </div>
                   </button>
                 );
@@ -272,6 +284,15 @@ export default function ConfigurationPage() {
           )}
         </div>
       </div>
+
+      {/* ─── Find Modulator ─────────────────────────────────────────────────────── */}
+      <ModulatorFinder
+        onChanged={() => {
+          refetchConfigs();
+          refetchNics();
+          refetchQam();
+        }}
+      />
 
       {/* ─── Output Destination ──────────────────────────────────────────────────── */}
       <div className="bg-card border border-border rounded-xl overflow-hidden">
@@ -296,7 +317,7 @@ export default function ConfigurationPage() {
               key={ch.id}
               channel={ch}
               config={getConfig(ch.id)}
-              targets={(nics ?? []).filter((nic) => !nic.internal)}
+              targets={(nics ?? []).filter((nic) => !nic.internal && !nic.usb)}
               onSaved={() => refetchConfigs()}
             />
           ))}

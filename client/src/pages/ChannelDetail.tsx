@@ -647,7 +647,7 @@ export default function ChannelDetailPage() {
               <OutputDestinationRow
                 channel={channel}
                 config={config ?? undefined}
-                targets={(nics ?? []).filter((nic) => !nic.internal)}
+                targets={(nics ?? []).filter((nic) => !nic.internal && !nic.usb)}
                 onSaved={() => utils.streamConfig.get.invalidate({ channelId })}
               />
               <p className="text-[10px] text-muted-foreground mt-2">

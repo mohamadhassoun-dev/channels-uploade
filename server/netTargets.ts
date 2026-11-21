@@ -8,6 +8,7 @@
 
 import { networkInterfaces } from "os";
 import { execFileSync } from "child_process";
+import { realpathSync } from "fs";
 
 export interface LocalTarget {
   name: string;
@@ -30,6 +31,13 @@ function ipv4ToInt(ip: string): number | null {
   return value >>> 0;
 }
 
+/** True for an IPv4 multicast group (224.0.0.0/4), usable for VLC tests. */
+export function isMulticastIpv4(ip: string): boolean {
+  const value = ipv4ToInt(ip.trim());
+  if (value === null) return false;
+  return value >= 0xe0000000 && value <= 0xefffffff;
+}
+
 export function inSameSubnet(ip: string, address: string, netmask: string): boolean {
   const destination = ipv4ToInt(ip);
   const local = ipv4ToInt(address);
@@ -48,11 +56,34 @@ export function subnetLabel(address: string, netmask: string): string {
   return `${dotted}/${bits}`;
 }
 
-/** Every non-loopback IPv4 interface on this host. */
+const usbCache = new Map<string, boolean>();
+
+/**
+ * True for a USB network adapter (a plugged-in dongle), false for a PCI card.
+ * Output must leave through the built-in card, so the stream never depends on
+ * a USB adapter that can be unplugged or re-enumerated mid-playout.
+ */
+export function isUsbInterface(name: string): boolean {
+  const cached = usbCache.get(name);
+  if (cached !== undefined) return cached;
+  let usb = name.startsWith("enx");
+  try {
+    if (process.platform === "linux") {
+      usb = /\/usb\d/.test(realpathSync(`/sys/class/net/${name}/device`));
+    }
+  } catch {
+    // Non-Linux host or vanished interface: keep the name-based guess
+  }
+  usbCache.set(name, usb);
+  return usb;
+}
+
+/** Every non-loopback, non-USB IPv4 interface on this host. */
 export function localTargets(): LocalTarget[] {
   const targets: LocalTarget[] = [];
   for (const [name, addresses] of Object.entries(networkInterfaces())) {
     if (!addresses) continue;
+    if (isUsbInterface(name)) continue;
     for (const address of addresses) {
       if (address.family !== "IPv4" || address.internal) continue;
       targets.push({

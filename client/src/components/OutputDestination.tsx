@@ -50,13 +50,13 @@ export function OutputDestinationRow({
   onSaved: () => void;
 }) {
   const [ip, setIp] = useState(config?.outputIp ?? "");
-  const [port, setPort] = useState(String(config?.outputPort ?? 1234));
+  const [port, setPort] = useState(config?.outputPort ? String(config.outputPort) : "1234");
   const [selectedKey, setSelectedKey] = useState("");
   const [result, setResult] = useState<{ ok: boolean; message: string } | null>(null);
 
   useEffect(() => {
     setIp(config?.outputIp ?? "");
-    setPort(String(config?.outputPort ?? 1234));
+    setPort(config?.outputPort ? String(config.outputPort) : "1234");
   }, [config?.outputIp, config?.outputPort]);
 
   const selected = targets.find((t) => `${t.name}-${t.address}` === selectedKey);

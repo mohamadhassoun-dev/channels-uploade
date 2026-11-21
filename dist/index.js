@@ -974,6 +974,7 @@ function readUdpBacklogBytes(pid) {
 // server/netTargets.ts
 import { networkInterfaces } from "os";
 import { execFileSync } from "child_process";
+import { realpathSync } from "fs";
 function ipv4ToInt(ip) {
   const parts = ip.split(".");
   if (parts.length !== 4) return null;
@@ -985,6 +986,11 @@ function ipv4ToInt(ip) {
     value = (value << 8) + octet;
   }
   return value >>> 0;
+}
+function isMulticastIpv4(ip) {
+  const value = ipv4ToInt(ip.trim());
+  if (value === null) return false;
+  return value >= 3758096384 && value <= 4026531839;
 }
 function inSameSubnet(ip, address, netmask) {
   const destination = ipv4ToInt(ip);
@@ -1002,10 +1008,25 @@ function subnetLabel(address, netmask) {
   const dotted = [24, 16, 8, 0].map((shift) => network >>> shift & 255).join(".");
   return `${dotted}/${bits}`;
 }
+var usbCache = /* @__PURE__ */ new Map();
+function isUsbInterface(name) {
+  const cached = usbCache.get(name);
+  if (cached !== void 0) return cached;
+  let usb = name.startsWith("enx");
+  try {
+    if (process.platform === "linux") {
+      usb = /\/usb\d/.test(realpathSync(`/sys/class/net/${name}/device`));
+    }
+  } catch {
+  }
+  usbCache.set(name, usb);
+  return usb;
+}
 function localTargets() {
   const targets = [];
   for (const [name, addresses] of Object.entries(networkInterfaces())) {
     if (!addresses) continue;
+    if (isUsbInterface(name)) continue;
     for (const address of addresses) {
       if (address.family !== "IPv4" || address.internal) continue;
       targets.push({
@@ -1359,6 +1380,11 @@ var StreamEngine = class extends EventEmitter {
     }
     const [config] = await db.select().from(streamConfigs).where(eq4(streamConfigs.channelId, channelId)).limit(1);
     if (!config) return { success: false, message: "Stream config not found" };
+    if (!config.outputIp?.trim() || !config.outputPort) {
+      const message = "No output destination set. Plug in the modulator, then pick its IP and port under Configuration \u2192 Output Destination.";
+      await this.addLog(channelId, "warn", message);
+      return { success: false, message };
+    }
     if (!resolveFfmpegBinary("ffmpeg")) {
       const message = ffmpegMissingMessage("ffmpeg");
       await this.addLog(channelId, "error", message);
@@ -1371,7 +1397,11 @@ var StreamEngine = class extends EventEmitter {
     try {
       const nicRows = await db.select().from(qamConfig).limit(1);
       const savedIp = nicRows[0]?.sourceIp?.trim();
-      let { target: local, pinned } = resolveOutputTarget(config.outputIp, savedIp ?? "");
+      const multicast = isMulticastIpv4(config.outputIp);
+      let { target: local, pinned } = multicast ? {
+        target: (savedIp ? localTargets().find((entry) => entry.address === savedIp) : void 0) ?? localTargets()[0],
+        pinned: false
+      } : resolveOutputTarget(config.outputIp, savedIp ?? "");
       if (local) {
         const device = routeDeviceFor(config.outputIp, local.address);
         if (device && device !== local.name) {
@@ -1419,7 +1449,7 @@ var StreamEngine = class extends EventEmitter {
       }
     } catch {
     }
-    if (sourceIp) {
+    if (sourceIp && !isMulticastIpv4(config.outputIp)) {
       const sourceSubnet = sourceIp.split(".").slice(0, 3).join(".");
       const destinationSubnet = config.outputIp.split(".").slice(0, 3).join(".");
       if (sourceSubnet !== destinationSubnet) {
@@ -1885,10 +1915,11 @@ var StreamEngine = class extends EventEmitter {
       args.push("-localaddr", sourceIp);
     }
     if (secondary && secondary.ip.trim() !== "") {
-      const secondaryUrl = `udp://${secondary.ip}:${secondary.port}`;
-      args.push("-map", "0", "-f", "tee", `[f=mpegts]${url}|[f=mpegts]${secondaryUrl}`);
+      const primaryUrl = `udp://${outputIp}:${outputPort}?pkt_size=1316`;
+      const secondaryUrl = `udp://${secondary.ip}:${secondary.port}?pkt_size=1316`;
+      args.push("-map", "0", "-f", "tee", `[f=mpegts]${primaryUrl}|[f=mpegts]${secondaryUrl}`);
     } else {
-      args.push(url);
+      args.push("-pkt_size", "1316", url);
     }
     return args;
   }
@@ -2286,6 +2317,140 @@ async function runOutputTest(options) {
     usedInterface: target?.name ?? null,
     interfaceRates: interfaceRates.filter((entry) => entry.mbps > 0),
     message
+  };
+}
+
+// server/outputDiscovery.ts
+import { execFile as execFile2 } from "child_process";
+import { promisify as promisify2 } from "util";
+var exec = promisify2(execFile2);
+function ipv4ToInt2(ip) {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const octet = Number(part);
+    if (octet > 255) return null;
+    value = (value << 8) + octet;
+  }
+  return value >>> 0;
+}
+function intToIpv4(value) {
+  return [24, 16, 8, 0].map((shift) => value >>> shift & 255).join(".");
+}
+function hostsToScan(address) {
+  const self = ipv4ToInt2(address);
+  if (self === null) return [];
+  const network = (self & 4294967040) >>> 0;
+  const hosts = [];
+  for (let host = 1; host <= 254; host++) {
+    const ip = network + host >>> 0;
+    if (ip === self) continue;
+    hosts.push(intToIpv4(ip));
+  }
+  return hosts;
+}
+var ANSWERED = /* @__PURE__ */ new Set(["REACHABLE", "STALE", "DELAY", "PROBE", "PERMANENT"]);
+async function readNeighbours() {
+  const found = /* @__PURE__ */ new Map();
+  let output = "";
+  try {
+    const result = await exec(process.env.IP_BINARY || "/usr/sbin/ip", ["neigh", "show"], {
+      encoding: "utf8",
+      timeout: 4e3
+    });
+    output = result.stdout;
+  } catch {
+    try {
+      const result = await exec("ip", ["neigh", "show"], { encoding: "utf8", timeout: 4e3 });
+      output = result.stdout;
+    } catch {
+      return found;
+    }
+  }
+  for (const line of output.split("\n")) {
+    const match = /^(\d+\.\d+\.\d+\.\d+)\s+dev\s+(\S+)(?:\s+lladdr\s+([0-9a-f:]{17}))?\s+(\w+)/i.exec(
+      line.trim()
+    );
+    if (!match) continue;
+    const [, ip, nicName, mac, state] = match;
+    if (!mac) continue;
+    found.set(ip, { mac: mac.toLowerCase(), nicName, state: state.toUpperCase() });
+  }
+  return found;
+}
+async function withConcurrency(items, limit, task) {
+  let index = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (index < items.length) {
+      const current = items[index++];
+      await task(current);
+    }
+  });
+  await Promise.all(workers);
+}
+async function ping(ip) {
+  try {
+    await exec("ping", ["-n", "-q", "-c", "1", "-W", "1", ip], { timeout: 2500 });
+  } catch {
+  }
+}
+async function discoverModulators() {
+  const startedAt = Date.now();
+  const interfaces = localTargets();
+  const neighbours = await readNeighbours();
+  const scanned = [];
+  const canPing = process.platform !== "win32";
+  if (canPing) {
+    for (const target of interfaces) {
+      const hosts = hostsToScan(target.address);
+      const pending2 = hosts.filter((ip) => {
+        const neighbour = neighbours.get(ip);
+        return !(neighbour && ANSWERED.has(neighbour.state));
+      });
+      await withConcurrency(pending2, 96, ping);
+      scanned.push({
+        nicName: target.name,
+        address: target.address,
+        subnet: target.subnet,
+        hostsProbed: hosts.length
+      });
+    }
+  } else {
+    for (const target of interfaces) {
+      scanned.push({
+        nicName: target.name,
+        address: target.address,
+        subnet: target.subnet,
+        hostsProbed: 0
+      });
+    }
+  }
+  const resolved = await readNeighbours();
+  const subnetOf = (nicName) => interfaces.find((entry) => entry.name === nicName)?.subnet ?? "";
+  const devices = [];
+  for (const [ip, neighbour] of Array.from(resolved.entries())) {
+    if (!ANSWERED.has(neighbour.state)) continue;
+    if (!subnetOf(neighbour.nicName)) continue;
+    devices.push({
+      ip,
+      mac: neighbour.mac,
+      nicName: neighbour.nicName,
+      subnet: subnetOf(neighbour.nicName),
+      state: neighbour.state
+    });
+  }
+  devices.sort((a, b) => {
+    const left = ipv4ToInt2(a.ip) ?? 0;
+    const right = ipv4ToInt2(b.ip) ?? 0;
+    return left - right;
+  });
+  return {
+    devices,
+    interfaces,
+    scanned,
+    durationMs: Date.now() - startedAt
   };
 }
 
@@ -3017,10 +3182,10 @@ var appRouter = router({
       const db = getDb();
       if (!db) throw new TRPCError3({ code: "INTERNAL_SERVER_ERROR" });
       const { channelId, ...data } = input;
-      if (data.outputIp && !findLocalTarget(data.outputIp)) {
+      if (data.outputIp && !isMulticastIpv4(data.outputIp) && !findLocalTarget(data.outputIp)) {
         throw new TRPCError3({ code: "BAD_REQUEST", message: unreachableMessage(data.outputIp) });
       }
-      if (data.secondaryIp && !findLocalTarget(data.secondaryIp)) {
+      if (data.secondaryIp && !isMulticastIpv4(data.secondaryIp) && !findLocalTarget(data.secondaryIp)) {
         throw new TRPCError3({ code: "BAD_REQUEST", message: unreachableMessage(data.secondaryIp) });
       }
       const existing = await db.select().from(streamConfigs).where(eq6(streamConfigs.channelId, channelId)).limit(1);
@@ -3061,6 +3226,28 @@ var appRouter = router({
         `Output test: ${result.message}`
       );
       return result;
+    }),
+    // Stop every stream and blank every destination, so no channel claims an
+    // output until the modulator is plugged in and its IP is picked again.
+    clearAll: publicProcedure.mutation(async () => {
+      const db = getDb();
+      if (!db) throw new TRPCError3({ code: "INTERNAL_SERVER_ERROR" });
+      const configs = await db.select().from(streamConfigs);
+      for (const config of configs) {
+        try {
+          await streamEngine.stopChannel(config.channelId);
+        } catch {
+        }
+      }
+      await db.update(streamConfigs).set({ outputIp: "", outputPort: 0, secondaryIp: null, secondaryPort: null });
+      for (const config of configs) {
+        await streamEngine.addLog(
+          config.channelId,
+          "info",
+          "Output destination cleared \u2014 pick the modulator IP and port again"
+        );
+      }
+      return { cleared: configs.length };
     }),
     listAll: publicProcedure.query(async () => {
       const db = getDb();
@@ -3141,7 +3328,8 @@ var appRouter = router({
               netmask: addr.netmask,
               subnet: subnetLabel(addr.address, addr.netmask),
               recommended: recommended?.name === name && recommended?.address === addr.address,
-              reachable: outputIps.some((ip) => inSameSubnet(ip, addr.address, addr.netmask))
+              reachable: outputIps.some((ip) => inSameSubnet(ip, addr.address, addr.netmask)),
+              usb: isUsbInterface(name)
             });
           }
         }
@@ -3174,15 +3362,21 @@ var appRouter = router({
           netmask: "",
           subnet: "",
           recommended: false,
-          reachable: false
+          reachable: false,
+          usb: isUsbInterface(name)
         });
       }
       return result.sort((a, b) => {
         if (a.internal !== b.internal) return a.internal ? 1 : -1;
+        if (a.usb !== b.usb) return a.usb ? 1 : -1;
         if (a.recommended !== b.recommended) return a.recommended ? -1 : 1;
         return a.name.localeCompare(b.name);
       });
     }),
+    // Sweep the network of every local interface and return the devices that
+    // answered, so the modulator can be picked from a list after it is plugged
+    // in instead of typing an address from memory.
+    discover: publicProcedure.mutation(async () => discoverModulators()),
     // Pick and persist the interface that can actually reach the configured
     // stream outputs — no manual selection needed.
     autoSelect: publicProcedure.mutation(async () => {
@@ -3236,6 +3430,12 @@ var appRouter = router({
     ).mutation(async ({ input }) => {
       const db = getDb();
       if (!db) throw new TRPCError3({ code: "INTERNAL_SERVER_ERROR" });
+      if (isUsbInterface(input.nicName)) {
+        throw new TRPCError3({
+          code: "PRECONDITION_FAILED",
+          message: `${input.nicName} is a USB network adapter \u2014 outputs use the built-in PCI network card. Select that card instead.`
+        });
+      }
       const self = localTargets().find((entry) => entry.address === input.sourceIp);
       if (self) {
         const configs = await db.select().from(streamConfigs);

@@ -117,6 +117,7 @@ function ChannelCard({ channel }: { channel: any }) {
   const { data: config } = trpc.streamConfig.get.useQuery({ channelId: channel.id });
   const [editingVlc, setEditingVlc] = useState(false);
   const [vlcPortDraft, setVlcPortDraft] = useState("");
+  const [vlcIpDraft, setVlcIpDraft] = useState("");
   const vlcMut = trpc.streamConfig.update.useMutation({
     onSuccess: () => {
       toast.success("VLC destination saved");
@@ -222,9 +223,16 @@ function ChannelCard({ channel }: { channel: any }) {
                 <div className="text-xs text-muted-foreground font-mono mt-0.5 flex items-center gap-1">
                   {editingVlc ? (
                     <>
-                      <span>VLC: udp://@192.168.0.2:</span>
+                      <span>VLC: udp://@</span>
                       <input
                         autoFocus
+                        value={vlcIpDraft}
+                        onChange={(e) => setVlcIpDraft(e.target.value)}
+                        placeholder="239.0.0.1"
+                        className="w-28 bg-transparent border border-border rounded px-1"
+                      />
+                      <span>:</span>
+                      <input
                         type="number"
                         value={vlcPortDraft}
                         onChange={(e) => setVlcPortDraft(e.target.value)}
@@ -234,7 +242,7 @@ function ChannelCard({ channel }: { channel: any }) {
                         onClick={() =>
                           vlcMut.mutate({
                             channelId: channel.id,
-                            secondaryIp: "192.168.0.2",
+                            secondaryIp: vlcIpDraft.trim(),
                             secondaryPort: Number(vlcPortDraft),
                           })
                         }
@@ -247,10 +255,13 @@ function ChannelCard({ channel }: { channel: any }) {
                       <span title="Open this in VLC: Media → Open Network Stream">
                         {config.secondaryIp && config.secondaryPort
                           ? `VLC: udp://@${config.secondaryIp}:${config.secondaryPort}`
-                          : "VLC: not set"}
+                          : config.outputIp && config.outputPort
+                            ? `VLC: udp://@${config.outputIp}:${config.outputPort}`
+                            : "VLC: not set"}
                       </span>
                       <button
                         onClick={() => {
+                          setVlcIpDraft(config.secondaryIp ?? "239.0.0.1");
                           setVlcPortDraft(String(config.secondaryPort ?? ""));
                           setEditingVlc(true);
                         }}
