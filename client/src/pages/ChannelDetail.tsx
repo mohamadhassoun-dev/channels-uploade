@@ -12,7 +12,7 @@ import { OutputDestinationRow } from "@/components/OutputDestination";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "sonner";
 import {
-  ArrowLeft, Play, Square, RefreshCw, Film, FolderOpen,
+  ArrowLeft, Play, PlayCircle, Pause, RefreshCw, Film, FolderOpen,
   Plus, Trash2, GripVertical, Settings, Wifi, Clock,
   Loader2, AlertCircle, Code, ChevronUp, ChevronDown, Upload,
 } from "lucide-react";
@@ -75,6 +75,10 @@ export default function ChannelDetailPage() {
     onError: (e) => toast.error(e.message),
   });
   const restartMut = trpc.channels.restart.useMutation({
+    onSuccess: (r) => { toast.success(r.message); utils.channels.get.invalidate({ id: channelId }); },
+    onError: (e) => toast.error(e.message),
+  });
+  const resumeMut = trpc.channels.resume.useMutation({
     onSuccess: (r) => { toast.success(r.message); utils.channels.get.invalidate({ id: channelId }); },
     onError: (e) => toast.error(e.message),
   });
@@ -259,6 +263,8 @@ export default function ChannelDetailPage() {
 
   const isActive = channel.status === "active";
   const isIdle = channel.status === "idle" || channel.status === "error";
+  // A stopped channel keeps its playlist position, so it can continue from it.
+  const canResume = isIdle && channel.elapsedSeconds > 0 && channel.totalSeconds > 0;
 
   return (
     <div className="p-6 max-w-5xl">
@@ -315,17 +321,30 @@ export default function ChannelDetailPage() {
           </div>
           <div className="flex items-center gap-2">
             {isIdle ? (
-              <Button size="sm" className="h-8 gap-1.5 bg-primary text-primary-foreground"
-                onClick={() => startMut.mutate({ id: channelId })} disabled={startMut.isPending}>
-                {startMut.isPending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
-                Start
-              </Button>
+              <>
+                {canResume && (
+                  <Button size="sm" className="h-8 gap-1.5 bg-primary text-primary-foreground"
+                    title={`Continue from ${formatTime(channel.elapsedSeconds)}`}
+                    onClick={() => resumeMut.mutate({ id: channelId })} disabled={resumeMut.isPending}>
+                    {resumeMut.isPending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <PlayCircle className="w-3.5 h-3.5" />}
+                    Resume
+                  </Button>
+                )}
+                <Button size="sm" variant={canResume ? "outline" : "default"}
+                  className={cn("h-8 gap-1.5", !canResume && "bg-primary text-primary-foreground")}
+                  title={canResume ? "Start from episode 1" : undefined}
+                  onClick={() => startMut.mutate({ id: channelId })} disabled={startMut.isPending}>
+                  {startMut.isPending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+                  {canResume ? "From start" : "Start"}
+                </Button>
+              </>
             ) : (
               <>
                 <Button size="sm" variant="outline" className="h-8 gap-1.5"
+                  title="Pause and keep the position — Resume continues here"
                   onClick={() => stopMut.mutate({ id: channelId })} disabled={stopMut.isPending}>
-                  {stopMut.isPending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Square className="w-3.5 h-3.5" />}
-                  Stop
+                  {stopMut.isPending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Pause className="w-3.5 h-3.5" />}
+                  Pause
                 </Button>
                 <Button size="sm" variant="outline" className="h-8 gap-1.5"
                   onClick={() => restartMut.mutate({ id: channelId })} disabled={restartMut.isPending}>
@@ -512,6 +531,21 @@ export default function ChannelDetailPage() {
                               Converted
                             </Badge>
                           )}
+                          <Badge
+                            variant="outline"
+                            className={cn(
+                              "text-[9px] px-1 py-0 h-4 shrink-0 font-normal",
+                              ep.logoApplied
+                                ? "border-[var(--status-active)]/50 text-[var(--status-active)]"
+                                : "border-[var(--status-error)]/50 text-[var(--status-error)]"
+                            )}
+                            title={
+                              ep.logoApplied
+                                ? "EdenLink logo overlay is applied to this episode during stream playback"
+                                : "EdenLink logo overlay is not available for this episode"
+                            }>
+                            {ep.logoApplied ? "Logo applied" : "No logo"}
+                          </Badge>
                         </div>
                         <div className="text-[10px] text-muted-foreground font-mono truncate">{ep.filePath}</div>
                         {convItems.get(ep.id)?.state === "converting" && (

@@ -1,2 +1,13 @@
-# At-rest encryption key for the modulator login — never commit it.
-data/qam-credentials.key
+# Runtime / local files — never commit these to GitHub.
+node_modules/
+playout.db
+playout.db-*
+*.log
+.playout.lock
+.playout/
+media/
+.manus-logs/
+
+# Local secrets and machine-specific tools
+data/
+.tools/

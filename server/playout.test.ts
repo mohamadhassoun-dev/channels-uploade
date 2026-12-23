@@ -17,6 +17,8 @@ vi.mock("./streamEngine", () => ({
     startChannel: vi.fn().mockResolvedValue({ success: true, message: "Channel starting..." }),
     stopChannel: vi.fn().mockResolvedValue({ success: true, message: "Channel stopped" }),
     restartChannel: vi.fn().mockResolvedValue({ success: true, message: "Channel starting..." }),
+    skipEpisode: vi.fn().mockResolvedValue({ success: true, message: "Skipping to next episode" }),
+    playEpisode: vi.fn().mockResolvedValue({ success: true, message: "Playing episode" }),
     startAll: vi.fn().mockResolvedValue(undefined),
     stopAll: vi.fn().mockResolvedValue(undefined),
     addLog: vi.fn().mockResolvedValue(undefined),
@@ -104,6 +106,24 @@ describe("channels router", () => {
     const caller = appRouter.createCaller(ctx);
     const result = await caller.channels.restart({ id: 1 });
     expect(streamEngine.restartChannel).toHaveBeenCalledWith(1);
+    expect(result.success).toBe(true);
+  });
+
+  it("skip episode calls streamEngine.skipEpisode", async () => {
+    const { streamEngine } = await import("./streamEngine");
+    const ctx = createCtx();
+    const caller = appRouter.createCaller(ctx);
+    const result = await caller.channels.skipEpisode({ id: 1 });
+    expect(streamEngine.skipEpisode).toHaveBeenCalledWith(1);
+    expect(result.success).toBe(true);
+  });
+
+  it("play episode calls streamEngine.playEpisode with episode id", async () => {
+    const { streamEngine } = await import("./streamEngine");
+    const ctx = createCtx();
+    const caller = appRouter.createCaller(ctx);
+    const result = await caller.channels.playEpisode({ id: 1, episodeId: 42 });
+    expect(streamEngine.playEpisode).toHaveBeenCalledWith(1, 42);
     expect(result.success).toBe(true);
   });
 

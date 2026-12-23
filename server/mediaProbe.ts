@@ -9,6 +9,8 @@ export interface MediaInfo {
   hasVideo: boolean;
   videoCodec: string | null;
   audioCodec: string | null;
+  videoTimeBase: string | null;
+  audioTimeBase: string | null;
   width: number;
   height: number;
   durationSeconds: number;
@@ -18,6 +20,8 @@ const EMPTY_MEDIA_INFO: MediaInfo = {
   hasVideo: false,
   videoCodec: null,
   audioCodec: null,
+  videoTimeBase: null,
+  audioTimeBase: null,
   width: 0,
   height: 0,
   durationSeconds: 0,
@@ -49,6 +53,7 @@ export async function probeMedia(filePath: string): Promise<MediaInfo> {
       streams?: Array<{
         codec_type?: string;
         codec_name?: string;
+        time_base?: string;
         width?: number;
         height?: number;
         disposition?: { attached_pic?: number };
@@ -68,6 +73,8 @@ export async function probeMedia(filePath: string): Promise<MediaInfo> {
       hasVideo: Boolean(video),
       videoCodec: video?.codec_name ?? null,
       audioCodec: audio?.codec_name ?? null,
+      videoTimeBase: video?.time_base ?? null,
+      audioTimeBase: audio?.time_base ?? null,
       width: Number(video?.width ?? 0),
       height: Number(video?.height ?? 0),
       durationSeconds: Number.isFinite(duration) ? duration : 0,

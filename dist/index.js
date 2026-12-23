@@ -4,7 +4,7 @@ import express2 from "express";
 import { createServer } from "http";
 import fs8 from "fs";
 import net from "net";
-import path9 from "path";
+import path10 from "path";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 
 // shared/const.ts
@@ -572,8 +572,8 @@ function registerStorageProxy(app) {
 
 // server/uploadRoute.ts
 import { createWriteStream } from "fs";
-import { mkdir as mkdir2, rename as rename2, unlink } from "fs/promises";
-import * as path5 from "path";
+import { access as access2, mkdir as mkdir3, rename as rename2, unlink } from "fs/promises";
+import * as path6 from "path";
 import { pipeline } from "stream/promises";
 import { desc, eq as eq5 } from "drizzle-orm";
 
@@ -694,6 +694,8 @@ var EMPTY_MEDIA_INFO = {
   hasVideo: false,
   videoCodec: null,
   audioCodec: null,
+  videoTimeBase: null,
+  audioTimeBase: null,
   width: 0,
   height: 0,
   durationSeconds: 0
@@ -726,6 +728,8 @@ async function probeMedia(filePath) {
       hasVideo: Boolean(video),
       videoCodec: video?.codec_name ?? null,
       audioCodec: audio?.codec_name ?? null,
+      videoTimeBase: video?.time_base ?? null,
+      audioTimeBase: audio?.time_base ?? null,
       width: Number(video?.width ?? 0),
       height: Number(video?.height ?? 0),
       durationSeconds: Number.isFinite(duration) ? duration : 0
@@ -761,11 +765,24 @@ async function probeDurationSeconds(filePath) {
 // server/mediaIngest.ts
 var CONCAT_SAFE_VIDEO = /* @__PURE__ */ new Set(["h264"]);
 var CONCAT_SAFE_AUDIO = /* @__PURE__ */ new Set(["aac", "mp3"]);
+var DEFAULT_VIDEO_TIME_BASE = "1/90000";
+var DEFAULT_AUDIO_TIME_BASE = "1/48000";
+function timeBaseDenominator(timeBase, fallback) {
+  if (!timeBase) return fallback;
+  const match = /^(\d+)\/(\d+)$/.exec(timeBase);
+  if (!match) return fallback;
+  const numerator = Number(match[1]);
+  const denominator = Number(match[2]);
+  return numerator === 1 && denominator > 0 ? denominator : fallback;
+}
 function isConcatSafe(info, reference) {
   if (!info.hasVideo || !info.videoCodec) return false;
   if (!CONCAT_SAFE_VIDEO.has(info.videoCodec)) return false;
   if (info.audioCodec && !CONCAT_SAFE_AUDIO.has(info.audioCodec)) return false;
-  if (reference && (info.width !== reference.width || info.height !== reference.height)) {
+  if (!reference) return true;
+  if (info.width !== reference.width || info.height !== reference.height) return false;
+  if (reference.videoTimeBase && info.videoTimeBase !== reference.videoTimeBase) return false;
+  if (reference.audioTimeBase && info.audioCodec && info.audioTimeBase !== reference.audioTimeBase) {
     return false;
   }
   return true;
@@ -786,7 +803,7 @@ function uniqueFilePath(dir, filename) {
 function runFfmpeg(args, onProgress) {
   const ffmpegPath = resolveFfmpegBinary("ffmpeg");
   if (!ffmpegPath) return Promise.reject(new Error(ffmpegMissingMessage("ffmpeg")));
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve2, reject) => {
     const trackProgress = Boolean(onProgress);
     const proc = spawn(
       ffmpegPath,
@@ -813,7 +830,7 @@ function runFfmpeg(args, onProgress) {
     proc.on("error", (error) => reject(new Error(`FFmpeg failed to start: ${error.message}`)));
     proc.on("close", (code) => {
       if (code === 0) {
-        resolve();
+        resolve2();
         return;
       }
       const detail = stderr.trim().split("\n").filter(Boolean).slice(-2).join(" | ");
@@ -823,6 +840,16 @@ function runFfmpeg(args, onProgress) {
 }
 async function transcodeForPlayout(sourcePath, outputPath, info, reference, onProgress) {
   await mkdir(path3.dirname(outputPath), { recursive: true });
+  const raster = reference ?? (info.width && info.height ? { width: info.width, height: info.height } : null);
+  const copyVideo = info.videoCodec === "h264" && (!reference || info.width === reference.width && info.height === reference.height);
+  const targetVideoTimescale = timeBaseDenominator(
+    reference?.videoTimeBase,
+    timeBaseDenominator(DEFAULT_VIDEO_TIME_BASE, 9e4)
+  );
+  const targetAudioRate = timeBaseDenominator(
+    reference?.audioTimeBase,
+    timeBaseDenominator(DEFAULT_AUDIO_TIME_BASE, 48e3)
+  );
   const args = [
     "-y",
     "-hide_banner",
@@ -830,32 +857,49 @@ async function transcodeForPlayout(sourcePath, outputPath, info, reference, onPr
     "error",
     "-i",
     sourcePath,
-    "-c:v",
-    "libx264",
-    "-preset",
-    "veryfast",
-    "-crf",
-    "21",
-    "-pix_fmt",
-    "yuv420p",
-    "-profile:v",
-    "baseline",
-    "-level:v",
-    "4.0",
-    "-r",
-    "25",
-    "-g",
-    "50"
+    "-map",
+    "0:v:0",
+    "-map",
+    "0:a:0?",
+    "-sn",
+    "-dn"
   ];
-  const raster = reference ?? (info.width && info.height ? { width: info.width, height: info.height } : null);
-  if (raster) args.push("-s", `${raster.width}x${raster.height}`);
+  if (copyVideo) {
+    args.push("-c:v", "copy");
+  } else {
+    args.push(
+      "-c:v",
+      "libx264",
+      "-preset",
+      "veryfast",
+      "-crf",
+      "21",
+      "-pix_fmt",
+      "yuv420p",
+      "-profile:v",
+      "baseline",
+      "-level:v",
+      "4.0",
+      "-r",
+      "25",
+      "-g",
+      "50"
+    );
+    if (raster) args.push("-s", `${raster.width}x${raster.height}`);
+  }
   if (info.audioCodec) {
-    args.push("-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2");
+    args.push("-c:a", "aac", "-b:a", "192k", "-ar", String(targetAudioRate), "-ac", "2");
   } else {
     args.push("-an");
   }
   const tempPath = `${outputPath}.part.mp4`;
-  args.push("-movflags", "+faststart", tempPath);
+  args.push(
+    "-video_track_timescale",
+    String(targetVideoTimescale),
+    "-movflags",
+    "+faststart",
+    tempPath
+  );
   const durationSeconds = info.durationSeconds;
   const reportProgress = onProgress && durationSeconds > 0 ? (seconds) => onProgress(Math.min(99, Math.round(seconds / durationSeconds * 100))) : void 0;
   try {
@@ -871,7 +915,12 @@ async function preparePlayableFile(filePath, reference, onProgress) {
   if (!info.hasVideo) {
     throw new Error(`no video stream found \u2014 ${path3.basename(filePath)} is not a playable video`);
   }
-  const raster = info.width && info.height ? { width: info.width, height: info.height } : null;
+  const raster = info.width && info.height ? {
+    width: info.width,
+    height: info.height,
+    videoTimeBase: info.videoTimeBase,
+    audioTimeBase: info.audioTimeBase
+  } : null;
   if (isConcatSafe(info, reference)) {
     return { path: filePath, durationSeconds: info.durationSeconds, transcoded: false, raster };
   }
@@ -890,7 +939,12 @@ async function preparePlayableFile(filePath, reference, onProgress) {
     path: outputPath,
     durationSeconds: converted.durationSeconds || info.durationSeconds,
     transcoded: true,
-    raster: converted.width && converted.height ? { width: converted.width, height: converted.height } : raster
+    raster: converted.width && converted.height ? {
+      width: converted.width,
+      height: converted.height,
+      videoTimeBase: converted.videoTimeBase,
+      audioTimeBase: converted.audioTimeBase
+    } : raster
   };
 }
 async function referenceRasterForChannel(channelId) {
@@ -899,7 +953,12 @@ async function referenceRasterForChannel(channelId) {
   const [first] = await db.select({ filePath: episodes.filePath }).from(episodes).where(eq2(episodes.channelId, channelId)).orderBy(asc(episodes.sortOrder)).limit(1);
   if (!first?.filePath) return void 0;
   const info = await probeMedia(first.filePath);
-  return info.width && info.height ? { width: info.width, height: info.height } : void 0;
+  return info.width && info.height ? {
+    width: info.width,
+    height: info.height,
+    videoTimeBase: info.videoTimeBase,
+    audioTimeBase: info.audioTimeBase
+  } : void 0;
 }
 
 // server/streamEngine.ts
@@ -908,6 +967,7 @@ import { spawn as spawn2 } from "child_process";
 import * as fs3 from "fs";
 import * as os from "os";
 import * as path4 from "path";
+import { fileURLToPath } from "url";
 
 // server/streamHealth.ts
 import * as fs2 from "fs";
@@ -1234,6 +1294,13 @@ function isLocalIpv4(address) {
   }
   return false;
 }
+function formatClock(seconds) {
+  const total = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor(total % 3600 / 60);
+  const s = total % 60;
+  return h > 0 ? `${h}:${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}` : `${m}:${s.toString().padStart(2, "0")}`;
+}
 function resolveEpisodeIndex(eps, elapsedSeconds) {
   let accumulated = 0;
   let lastKnown = -1;
@@ -1247,6 +1314,29 @@ function resolveEpisodeIndex(eps, elapsedSeconds) {
   return lastKnown === -1 ? 0 : lastKnown;
 }
 var MAX_RESTART_ATTEMPTS = 3;
+var CHANNEL_LOGO_FILE = "edenlink-logo.png";
+function resolveChannelLogoPath() {
+  const candidates = [
+    process.env.PLAYOUT_LOGO_PATH?.trim(),
+    path4.resolve(process.cwd(), "server", "assets", CHANNEL_LOGO_FILE)
+  ];
+  try {
+    const here = path4.dirname(fileURLToPath(import.meta.url));
+    candidates.push(
+      path4.resolve(here, "assets", CHANNEL_LOGO_FILE),
+      path4.resolve(here, "..", "server", "assets", CHANNEL_LOGO_FILE)
+    );
+  } catch {
+  }
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      if (fs3.existsSync(candidate)) return candidate;
+    } catch {
+    }
+  }
+  return null;
+}
 var StreamEngine = class extends EventEmitter {
   states = /* @__PURE__ */ new Map();
   processes = /* @__PURE__ */ new Map();
@@ -1254,6 +1344,11 @@ var StreamEngine = class extends EventEmitter {
   episodeLists = /* @__PURE__ */ new Map();
   restartAttempts = /* @__PURE__ */ new Map();
   playlistPaths = /* @__PURE__ */ new Map();
+  /** Channels currently playing a one-off "resume" run that ends at the list end. */
+  resumeRuns = /* @__PURE__ */ new Set();
+  /** Debounced playlist reloads for active channels whose episodes changed. */
+  refreshTimers = /* @__PURE__ */ new Map();
+  refreshing = /* @__PURE__ */ new Set();
   /** Last cumulative FFmpeg size= per channel, for usage deltas. */
   lastSizes = /* @__PURE__ */ new Map();
   usageTimer = null;
@@ -1295,7 +1390,7 @@ var StreamEngine = class extends EventEmitter {
   async resumeChannels(channelIds) {
     for (const channelId of channelIds) {
       try {
-        const result = await this.startChannel(channelId);
+        const result = await this.startChannel(channelId, { resume: true });
         if (result.success) {
           await this.addLog(channelId, "info", "Auto-resumed after server restart");
         } else {
@@ -1310,7 +1405,7 @@ var StreamEngine = class extends EventEmitter {
         ).catch(() => {
         });
       }
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await new Promise((resolve2) => setTimeout(resolve2, 400));
     }
   }
   /** Kill FFmpeg children left behind by a previous server process. */
@@ -1340,6 +1435,10 @@ var StreamEngine = class extends EventEmitter {
     } catch {
     }
   }
+  /** True when the global stream filter will burn the EdenLink logo into episodes. */
+  isLogoOverlayEnabled() {
+    return resolveChannelLogoPath() !== null;
+  }
   getState(channelId) {
     return this.states.get(channelId);
   }
@@ -1356,7 +1455,7 @@ var StreamEngine = class extends EventEmitter {
     return { ...state, udpBacklogBytes: udpBacklogBytes ?? void 0, warnings };
   }
   // ─── Start Channel ────────────────────────────────────────────────────────
-  async startChannel(channelId) {
+  async startChannel(channelId, options = {}) {
     const db = getDb();
     if (!db) return { success: false, message: "Database not available" };
     const [ch] = await db.select().from(channels).where(eq4(channels.id, channelId)).limit(1);
@@ -1392,6 +1491,20 @@ var StreamEngine = class extends EventEmitter {
       return { success: false, message };
     }
     const loop = ch.loopEnabled !== false;
+    const playlistSeconds = validEps.reduce((sum, ep) => sum + ep.durationSeconds, 0);
+    let startOffset = 0;
+    let startIndex = 0;
+    const customStart = options.startIndex !== void 0;
+    if (customStart) {
+      startIndex = Math.min(
+        Math.max(0, Math.floor(options.startIndex)),
+        validEps.length - 1
+      );
+      startOffset = validEps.slice(0, startIndex).reduce((sum, ep) => sum + ep.durationSeconds, 0);
+    } else if (options.resume && ch.elapsedSeconds > 0) {
+      startOffset = playlistSeconds > 0 ? ch.elapsedSeconds % playlistSeconds : ch.elapsedSeconds;
+      startIndex = startOffset > 0 ? resolveEpisodeIndex(validEps, startOffset) : 0;
+    }
     let sourceIp;
     let nicName;
     try {
@@ -1465,10 +1578,10 @@ var StreamEngine = class extends EventEmitter {
     const state = {
       channelId,
       status: "starting",
-      currentEpisodeIndex: 0,
-      currentEpisodeName: validEps[0]?.filename ?? "",
-      elapsedSeconds: 0,
-      totalSeconds: validEps[0]?.durationSeconds ?? 0,
+      currentEpisodeIndex: startIndex,
+      currentEpisodeName: validEps[startIndex]?.filename ?? "",
+      elapsedSeconds: startOffset,
+      totalSeconds: playlistSeconds,
       startedAt: /* @__PURE__ */ new Date(),
       sourceIp,
       nicName
@@ -1477,21 +1590,29 @@ var StreamEngine = class extends EventEmitter {
     this.episodeLists.set(channelId, validEps);
     await db.update(channels).set({
       status: "starting",
-      currentEpisodeIndex: 0,
-      currentEpisodeName: validEps[0]?.filename ?? "",
-      elapsedSeconds: 0
+      currentEpisodeIndex: startIndex,
+      currentEpisodeName: validEps[startIndex]?.filename ?? "",
+      elapsedSeconds: startOffset
     }).where(eq4(channels.id, channelId));
     await this.addLog(
       channelId,
       "info",
-      `Starting channel "${ch.name}" with ${validEps.length} episodes \u2192 udp://${config.outputIp}:${config.outputPort}`
+      customStart ? `Starting channel "${ch.name}" at episode ${startIndex + 1}/${validEps.length}: "${validEps[startIndex]?.filename ?? ""}" \u2192 udp://${config.outputIp}:${config.outputPort}` : startOffset > 0 ? `Resuming channel "${ch.name}" at ${formatClock(startOffset)} \u2014 episode ${startIndex + 1}/${validEps.length} \u2192 udp://${config.outputIp}:${config.outputPort}` : `Starting channel "${ch.name}" with ${validEps.length} episodes \u2192 udp://${config.outputIp}:${config.outputPort}`
     );
-    this.spawnConcatProcess(channelId, config, validEps, sourceIp, loop);
+    this.spawnConcatProcess(
+      channelId,
+      config,
+      validEps,
+      sourceIp,
+      loop,
+      startOffset,
+      customStart ? startIndex : void 0
+    );
     this.emit("stateChange", channelId, state);
     return { success: true, message: "Channel starting..." };
   }
   // ─── Write concat playlist and spawn FFmpeg ───────────────────────────────
-  spawnConcatProcess(channelId, config, eps, sourceIp, loop) {
+  spawnConcatProcess(channelId, config, eps, sourceIp, loop, seekSeconds = 0, forcedStartIndex) {
     const ffmpegPath = resolveFfmpegBinary("ffmpeg");
     if (!ffmpegPath) {
       const message = ffmpegMissingMessage("ffmpeg");
@@ -1499,9 +1620,20 @@ var StreamEngine = class extends EventEmitter {
       this.setChannelError(channelId, message);
       return;
     }
+    const startIndex = forcedStartIndex !== void 0 ? Math.min(Math.max(0, Math.floor(forcedStartIndex)), eps.length - 1) : seekSeconds > 0 ? resolveEpisodeIndex(eps, seekSeconds) : 0;
+    const offsetBeforeStart = eps.slice(0, startIndex).reduce((sum, ep) => sum + ep.durationSeconds, 0);
+    const inpoint = seekSeconds > 0 ? Math.max(0, seekSeconds - offsetBeforeStart) : 0;
+    const runEps = startIndex > 0 ? eps.slice(startIndex) : eps;
+    const partialRun = (seekSeconds > 0 || startIndex > 0) && loop;
+    if (partialRun) this.resumeRuns.add(channelId);
+    else this.resumeRuns.delete(channelId);
     const playlistPath = path4.join(os.tmpdir(), `playout_ch${channelId}.txt`);
     try {
-      const lines = eps.map((ep) => `file '${ep.filePath.replace(/\\/g, "/").replace(/'/g, "'\\'")}'`).join("\n");
+      const lines = runEps.map((ep, i) => {
+        const file = `file '${ep.filePath.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`;
+        return i === 0 && inpoint > 0.5 ? `${file}
+inpoint ${inpoint.toFixed(3)}` : file;
+      }).join("\n");
       fs3.writeFileSync(playlistPath, lines + "\n", "utf8");
       this.playlistPaths.set(channelId, playlistPath);
     } catch (err) {
@@ -1520,7 +1652,7 @@ var StreamEngine = class extends EventEmitter {
       sourceIp,
       true,
       // useConcat
-      loop,
+      partialRun ? false : loop,
       config.secondaryIp && config.secondaryPort ? { ip: config.secondaryIp, port: config.secondaryPort } : null
     );
     this.addLog(channelId, "debug", `FFmpeg: ${ffmpegPath} ${cmd.join(" ")}`);
@@ -1544,9 +1676,10 @@ var StreamEngine = class extends EventEmitter {
     const state = this.states.get(channelId);
     if (state) {
       state.status = "active";
-      state.currentEpisodeIndex = 0;
-      state.currentEpisodeName = eps[0]?.filename ?? "";
-      state.elapsedSeconds = 0;
+      const index = startIndex;
+      state.currentEpisodeIndex = index;
+      state.currentEpisodeName = eps[index]?.filename ?? "";
+      state.elapsedSeconds = seekSeconds;
       state.totalSeconds = eps.reduce((sum, ep) => sum + ep.durationSeconds, 0);
       state.pid = proc.pid;
       state.startedAt = /* @__PURE__ */ new Date();
@@ -1556,16 +1689,16 @@ var StreamEngine = class extends EventEmitter {
     if (db) {
       db.update(channels).set({
         status: "active",
-        currentEpisodeIndex: 0,
-        currentEpisodeName: eps[0]?.filename ?? "",
-        elapsedSeconds: 0
+        currentEpisodeIndex: state?.currentEpisodeIndex ?? 0,
+        currentEpisodeName: state?.currentEpisodeName ?? "",
+        elapsedSeconds: seekSeconds
       }).where(eq4(channels.id, channelId)).catch(() => {
       });
     }
     this.addLog(
       channelId,
       "info",
-      loop ? `Streaming ${eps.length} episode(s) in seamless loop via concat playlist` : `Streaming ${eps.length} episode(s) once (loop disabled)`
+      partialRun ? `Started at ${formatClock(seekSeconds)} \u2014 episode ${startIndex + 1}/${eps.length}, playing to the end of the playlist, then looping from episode 1` : loop ? `Streaming ${eps.length} episode(s) in seamless loop via concat playlist` : `Streaming ${eps.length} episode(s) once (loop disabled)`
     );
     proc.stderr?.on("data", (data) => {
       const line = data.toString().trim();
@@ -1613,6 +1746,17 @@ var StreamEngine = class extends EventEmitter {
       if (signal === "SIGKILL" || signal === "SIGTERM") {
         return;
       }
+      if (code === 0 && this.resumeRuns.has(channelId)) {
+        this.resumeRuns.delete(channelId);
+        this.addLog(
+          channelId,
+          "info",
+          "Reached the last episode in this run \u2014 continuing playlist loop from episode 1"
+        );
+        const resumeEps = this.episodeLists.get(channelId) ?? eps;
+        this.spawnConcatProcess(channelId, config, resumeEps, sourceIp, loop, 0);
+        return;
+      }
       if (code === 0 && !loop) {
         this.addLog(channelId, "info", "Playlist finished \u2014 looping disabled, channel stopped");
         void this.stopChannel(channelId);
@@ -1642,7 +1786,14 @@ var StreamEngine = class extends EventEmitter {
         const latestState = this.states.get(channelId);
         if (latestState && latestState.status === "active") {
           const currentEps = this.episodeLists.get(channelId) ?? eps;
-          this.spawnConcatProcess(channelId, config, currentEps, sourceIp, loop);
+          this.spawnConcatProcess(
+            channelId,
+            config,
+            currentEps,
+            sourceIp,
+            loop,
+            Math.max(0, latestState.elapsedSeconds)
+          );
         }
       }, 3e3);
     });
@@ -1698,26 +1849,35 @@ var StreamEngine = class extends EventEmitter {
     this.restartAttempts.delete(channelId);
     this.lastSizes.delete(channelId);
     await flushUsage();
+    const previous = this.states.get(channelId);
+    const savedElapsed = previous?.elapsedSeconds ?? 0;
+    const savedIndex = previous?.currentEpisodeIndex ?? 0;
+    const savedName = previous?.currentEpisodeName ?? "";
+    const savedTotal = previous?.totalSeconds ?? 0;
     const newState = {
       channelId,
       status: "idle",
-      currentEpisodeIndex: 0,
-      currentEpisodeName: "",
-      elapsedSeconds: 0,
-      totalSeconds: 0,
+      currentEpisodeIndex: savedIndex,
+      currentEpisodeName: savedName,
+      elapsedSeconds: savedElapsed,
+      totalSeconds: savedTotal,
       pid: void 0
     };
     this.states.set(channelId, newState);
     if (db && persistIdle) {
       await db.update(channels).set({
         status: "idle",
-        currentEpisodeIndex: 0,
-        currentEpisodeName: "",
-        elapsedSeconds: 0,
-        totalSeconds: 0
+        currentEpisodeIndex: savedIndex,
+        currentEpisodeName: savedName,
+        elapsedSeconds: savedElapsed,
+        totalSeconds: savedTotal
       }).where(eq4(channels.id, channelId));
     }
-    await this.addLog(channelId, "info", "Channel stopped");
+    await this.addLog(
+      channelId,
+      "info",
+      savedElapsed > 0 ? `Channel stopped at ${formatClock(savedElapsed)} \u2014 press Resume to continue from here` : "Channel stopped"
+    );
     this.emit("stateChange", channelId, newState);
     return { success: true, message: "Channel stopped" };
   }
@@ -1725,6 +1885,113 @@ var StreamEngine = class extends EventEmitter {
     await this.stopChannel(channelId);
     await new Promise((r) => setTimeout(r, 800));
     return this.startChannel(channelId);
+  }
+  /** Advance an active channel to the next valid episode in its playlist. */
+  async skipEpisode(channelId) {
+    const db = getDb();
+    if (!db) return { success: false, message: "Database not available" };
+    const state = this.states.get(channelId);
+    if (!state || state.status !== "active") {
+      return { success: false, message: "Channel is not running" };
+    }
+    const eps = await db.select().from(episodes).where(eq4(episodes.channelId, channelId)).orderBy(asc2(episodes.sortOrder));
+    const validEps = eps.filter((ep) => {
+      try {
+        return fs3.existsSync(ep.filePath);
+      } catch {
+        return false;
+      }
+    });
+    if (validEps.length === 0) {
+      return { success: false, message: "No valid episode files found" };
+    }
+    const currentIndex = Math.min(
+      Math.max(0, state.currentEpisodeIndex),
+      validEps.length - 1
+    );
+    const nextIndex = (currentIndex + 1) % validEps.length;
+    const result = await this.startChannel(channelId, { startIndex: nextIndex });
+    return result.success ? { success: true, message: `Skipping to next episode: ${validEps[nextIndex]?.filename ?? ""}` } : result;
+  }
+  /** Start a channel at a specific episode from the beginning. */
+  async playEpisode(channelId, episodeId) {
+    const db = getDb();
+    if (!db) return { success: false, message: "Database not available" };
+    const eps = await db.select().from(episodes).where(eq4(episodes.channelId, channelId)).orderBy(asc2(episodes.sortOrder));
+    const validEps = eps.filter((ep) => {
+      try {
+        return fs3.existsSync(ep.filePath);
+      } catch {
+        return false;
+      }
+    });
+    const targetIndex = validEps.findIndex((ep) => ep.id === episodeId);
+    if (targetIndex < 0) {
+      return { success: false, message: "Episode not found for this channel" };
+    }
+    const result = await this.startChannel(channelId, { startIndex: targetIndex });
+    return result.success ? { success: true, message: `Playing episode: ${validEps[targetIndex]?.filename ?? ""}` } : result;
+  }
+  /** Continue a stopped channel from the position saved when it was stopped. */
+  async resumeChannel(channelId) {
+    const result = await this.startChannel(channelId, { resume: true });
+    return result.success ? { success: true, message: "Resuming from the last position..." } : result;
+  }
+  /** Debounced reload for an active channel after its episode list changes. */
+  schedulePlaylistRefresh(channelId, delayMs = 2e3) {
+    const existing = this.refreshTimers.get(channelId);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.refreshTimers.delete(channelId);
+      void this.refreshChannelPlaylist(channelId);
+    }, delayMs);
+    timer.unref?.();
+    this.refreshTimers.set(channelId, timer);
+  }
+  /** Reload episodes and restart an active channel at its current position. */
+  async refreshChannelPlaylist(channelId) {
+    const state = this.states.get(channelId);
+    if (!state || state.status !== "active") {
+      return { success: true, message: "Channel not active" };
+    }
+    if (this.refreshing.has(channelId)) {
+      this.schedulePlaylistRefresh(channelId, 1e3);
+      return { success: false, message: "Playlist refresh already in progress" };
+    }
+    this.refreshing.add(channelId);
+    try {
+      await this.stopChannel(channelId);
+      await new Promise((resolve2) => setTimeout(resolve2, 300));
+      const result = await this.startChannel(channelId, { resume: true });
+      if (result.success) {
+        await this.addLog(channelId, "info", "Playlist refreshed with latest episodes");
+      }
+      return result;
+    } finally {
+      this.refreshing.delete(channelId);
+    }
+  }
+  /** Resume every channel that has a saved position and is not on air. */
+  async resumeAll() {
+    const db = getDb();
+    if (!db) return { resumed: 0, skipped: 0 };
+    const allChannels = await db.select().from(channels);
+    let resumed = 0;
+    let skipped = 0;
+    for (const ch of allChannels) {
+      if (ch.status === "active" || ch.elapsedSeconds <= 0) {
+        skipped += 1;
+        continue;
+      }
+      const result = await this.startChannel(ch.id, { resume: true });
+      if (result.success) {
+        resumed += 1;
+        await new Promise((r) => setTimeout(r, 300));
+      } else {
+        skipped += 1;
+      }
+    }
+    return { resumed, skipped };
   }
   async startAll() {
     const db = getDb();
@@ -1852,6 +2119,22 @@ var StreamEngine = class extends EventEmitter {
     } else {
       args.push("-re", "-i", filePath);
     }
+    const logoPath = resolveChannelLogoPath();
+    if (logoPath) {
+      args.push("-i", logoPath);
+      const [outWidth, outHeight] = size.split("x").map(Number);
+      const logoWidth = Math.max(48, Math.round(outWidth * 0.11));
+      const margin = Math.max(8, Math.round(outWidth * 0.015));
+      const logoX = margin + Math.round(outWidth * 0.02);
+      args.push(
+        "-filter_complex",
+        `[0:v]scale=${outWidth}:${outHeight}[vbase];[1:v]scale=${logoWidth}:-1,format=rgba[logo];[vbase][logo]overlay=${logoX}:${margin}:eof_action=repeat:repeatlast=1[vout]`,
+        "-map",
+        "[vout]",
+        "-map",
+        "0:a:0?"
+      );
+    }
     args.push(
       "-c:v",
       "libx264",
@@ -1917,7 +2200,8 @@ var StreamEngine = class extends EventEmitter {
     if (secondary && secondary.ip.trim() !== "") {
       const primaryUrl = `udp://${outputIp}:${outputPort}?pkt_size=1316`;
       const secondaryUrl = `udp://${secondary.ip}:${secondary.port}?pkt_size=1316`;
-      args.push("-map", "0", "-f", "tee", `[f=mpegts]${primaryUrl}|[f=mpegts]${secondaryUrl}`);
+      if (!logoPath) args.push("-map", "0");
+      args.push("-f", "tee", `[f=mpegts]${primaryUrl}|[f=mpegts]${secondaryUrl}`);
     } else {
       args.push("-pkt_size", "1316", url);
     }
@@ -1953,89 +2237,155 @@ var StreamEngine = class extends EventEmitter {
 };
 var streamEngine = new StreamEngine();
 
+// server/uploadPaths.ts
+import { access, mkdir as mkdir2, readFile } from "fs/promises";
+import { homedir } from "os";
+import * as path5 from "path";
+var UPLOAD_DIR_CONFIG = path5.join(homedir(), ".playout-upload-dir");
+var UPLOAD_READY_MARKER = ".playout-upload-ready";
+async function configuredUploadDir() {
+  const envDir = process.env.PLAYOUT_UPLOAD_DIR?.trim();
+  if (envDir) return envDir;
+  try {
+    const dir = (await readFile(UPLOAD_DIR_CONFIG, "utf8")).trim();
+    return dir || null;
+  } catch {
+    return null;
+  }
+}
+function channelFolderName(channelNumber) {
+  return `channel-${channelNumber}`;
+}
+function channelUploadFolder(root, channelNumber) {
+  return path5.join(root, channelFolderName(channelNumber));
+}
+async function ensureChannelUploadFolder(channelNumber) {
+  const root = await configuredUploadDir();
+  if (!root) return null;
+  try {
+    await access(path5.join(root, UPLOAD_READY_MARKER));
+    const folder = channelUploadFolder(root, channelNumber);
+    await mkdir2(folder, { recursive: true });
+    return folder;
+  } catch {
+    return null;
+  }
+}
+
 // server/uploadRoute.ts
 function registerUploadRoute(app) {
-  app.post("/api/upload", async (req, res) => {
-    const channelId = Number(req.query.channelId);
-    const filename = sanitizeFilename(String(req.query.filename ?? ""));
-    if (!Number.isInteger(channelId) || channelId <= 0) {
-      res.status(400).json({ error: "A valid channelId is required" });
-      return;
-    }
-    if (!isVideoFile(filename)) {
-      res.status(400).json({
-        error: `Unsupported file type: ${path5.extname(filename) || "(no extension)"}`
+  app.post("/api/upload", (req, res) => {
+    handleUpload(req, res).catch((error) => {
+      console.error("[Upload] Upload handler failed:", error);
+      if (!res.headersSent) {
+        res.status(500).json({ error: `Upload failed: ${error.message}` });
+      }
+    });
+  });
+}
+async function handleUpload(req, res) {
+  const channelId = Number(req.query.channelId);
+  const filename = sanitizeFilename(String(req.query.filename ?? ""));
+  if (!Number.isInteger(channelId) || channelId <= 0) {
+    res.status(400).json({ error: "A valid channelId is required" });
+    return;
+  }
+  if (!isVideoFile(filename)) {
+    res.status(400).json({
+      error: `Unsupported file type: ${path6.extname(filename) || "(no extension)"}`
+    });
+    return;
+  }
+  const db = getDb();
+  if (!db) {
+    res.status(500).json({ error: "Database not available" });
+    return;
+  }
+  const [channel] = await db.select().from(channels).where(eq5(channels.id, channelId)).limit(1);
+  if (!channel) {
+    res.status(404).json({ error: "Channel not found" });
+    return;
+  }
+  const configuredFolder = await configuredUploadDir();
+  let folderPath;
+  if (configuredFolder) {
+    folderPath = channelUploadFolder(configuredFolder, channel.channelNumber);
+    try {
+      await access2(path6.join(configuredFolder, UPLOAD_READY_MARKER));
+    } catch {
+      res.status(503).json({
+        error: `The NAS upload folder (${configuredFolder}) is not mounted or ready. Check the QNAP mount and upload again.`
       });
       return;
     }
-    const db = getDb();
-    if (!db) {
-      res.status(500).json({ error: "Database not available" });
-      return;
-    }
-    const [channel] = await db.select().from(channels).where(eq5(channels.id, channelId)).limit(1);
-    if (!channel) {
-      res.status(404).json({ error: "Channel not found" });
-      return;
-    }
-    let folderPath = channel.folderPath?.trim();
+  } else {
+    folderPath = channel.folderPath?.trim() ?? "";
     if (!folderPath) {
-      folderPath = path5.join(process.cwd(), "media", `channel-${channelId}`);
+      folderPath = path6.join(process.cwd(), "media", `channel-${channelId}`);
       await db.update(channels).set({ folderPath }).where(eq5(channels.id, channelId));
     }
-    await mkdir2(folderPath, { recursive: true });
-    const tempPath = path5.join(
-      folderPath,
-      `.upload-${Date.now()}-${Math.random().toString(36).slice(2)}${path5.extname(filename)}`
-    );
-    const destination = uniqueFilePath(folderPath, filename);
-    try {
-      await pipeline(req, createWriteStream(tempPath));
-      await rename2(tempPath, destination);
-    } catch (error) {
-      await unlink(tempPath).catch(() => {
-      });
-      res.status(500).json({ error: `Upload failed: ${error.message}` });
-      return;
-    }
-    try {
-      const reference = await referenceRasterForChannel(channelId);
-      const playable = await preparePlayableFile(destination, reference);
-      if (playable.path !== destination) {
-        await unlink(destination).catch(() => {
-        });
-      }
-      const [last] = await db.select({ sortOrder: episodes.sortOrder }).from(episodes).where(eq5(episodes.channelId, channelId)).orderBy(desc(episodes.sortOrder)).limit(1);
-      await db.insert(episodes).values({
-        channelId,
-        filename,
-        filePath: playable.path,
-        sortOrder: (last?.sortOrder ?? -1) + 1,
-        durationSeconds: playable.durationSeconds
-      });
-      await streamEngine.addLog(
-        channelId,
-        "info",
-        `Uploaded ${filename}${playable.transcoded ? " (converted for playout)" : ""}`
-      );
-      res.json({
-        success: true,
-        filename,
-        filePath: playable.path,
-        durationSeconds: playable.durationSeconds,
-        transcoded: playable.transcoded
-      });
-    } catch (error) {
+  }
+  try {
+    await mkdir3(folderPath, { recursive: true });
+  } catch (error) {
+    const fallback = path6.join(process.cwd(), "media", `channel-${channelId}`);
+    res.status(400).json({
+      error: configuredFolder ? `Cannot write to the NAS folder for channel ${channel.channelNumber} (${folderPath}): ${error.message}` : `Cannot write to the folder of channel ${channel.channelNumber} (${folderPath}): ${error.message}. Set a writable folder path on the channel page (for example ${fallback}) and upload again.`
+    });
+    return;
+  }
+  const tempPath = path6.join(
+    folderPath,
+    `.upload-${Date.now()}-${Math.random().toString(36).slice(2)}${path6.extname(filename)}`
+  );
+  const destination = uniqueFilePath(folderPath, filename);
+  try {
+    await pipeline(req, createWriteStream(tempPath));
+    await rename2(tempPath, destination);
+  } catch (error) {
+    await unlink(tempPath).catch(() => {
+    });
+    res.status(500).json({ error: `Upload failed: ${error.message}` });
+    return;
+  }
+  try {
+    const reference = await referenceRasterForChannel(channelId);
+    const playable = await preparePlayableFile(destination, reference);
+    if (playable.path !== destination) {
       await unlink(destination).catch(() => {
       });
-      res.status(400).json({ error: `Could not add ${filename}: ${error.message}` });
     }
-  });
+    const [last] = await db.select({ sortOrder: episodes.sortOrder }).from(episodes).where(eq5(episodes.channelId, channelId)).orderBy(desc(episodes.sortOrder)).limit(1);
+    await db.insert(episodes).values({
+      channelId,
+      filename,
+      filePath: playable.path,
+      sortOrder: (last?.sortOrder ?? -1) + 1,
+      durationSeconds: playable.durationSeconds
+    });
+    await streamEngine.addLog(
+      channelId,
+      "info",
+      `Uploaded ${filename}${playable.transcoded ? " (converted for playout)" : ""}`
+    );
+    streamEngine.schedulePlaylistRefresh(channelId);
+    res.json({
+      success: true,
+      filename,
+      filePath: playable.path,
+      durationSeconds: playable.durationSeconds,
+      transcoded: playable.transcoded
+    });
+  } catch (error) {
+    await unlink(destination).catch(() => {
+    });
+    res.status(400).json({ error: `Could not add ${filename}: ${error.message}` });
+  }
 }
 
 // server/routers.ts
-import { readdir, readFile } from "fs/promises";
-import { join as join6 } from "path";
+import { readdir, readFile as readFile2 } from "fs/promises";
+import { join as join7 } from "path";
 import { networkInterfaces as networkInterfaces4 } from "os";
 
 // server/_core/systemRouter.ts
@@ -2260,7 +2610,7 @@ async function runOutputTest(options) {
   if (options.sourceIp) args.push("-localaddr", options.sourceIp);
   args.push(`udp://${options.outputIp}:${options.outputPort}`);
   let stalled = false;
-  const bytesSent = await new Promise((resolve, reject) => {
+  const bytesSent = await new Promise((resolve2, reject) => {
     const proc = spawn3(ffmpegPath, args, { stdio: ["ignore", "pipe", "pipe"] });
     let stderr = "";
     let lastSize = 0;
@@ -2290,7 +2640,7 @@ async function runOutputTest(options) {
     proc.on("close", (code) => {
       clearTimeout(watchdog);
       if (code === 0 || stalled) {
-        resolve(lastSize);
+        resolve2(lastSize);
         return;
       }
       const detail = stderr.trim().split("\n").filter(Boolean).pop();
@@ -2457,7 +2807,7 @@ async function discoverModulators() {
 // server/systemInfo.ts
 import * as fs5 from "fs";
 import * as os2 from "os";
-import * as path6 from "path";
+import * as path7 from "path";
 function readCpuTimes() {
   let idle = 0;
   let total = 0;
@@ -2577,8 +2927,8 @@ function readNetwork() {
   const result = [];
   for (const name of Array.from(names).sort()) {
     if (name === "lo") continue;
-    const rxTotalBytes = readCounter(path6.join(NET_DIR, name, "statistics", "rx_bytes"));
-    const txTotalBytes = readCounter(path6.join(NET_DIR, name, "statistics", "tx_bytes"));
+    const rxTotalBytes = readCounter(path7.join(NET_DIR, name, "statistics", "rx_bytes"));
+    const txTotalBytes = readCounter(path7.join(NET_DIR, name, "statistics", "tx_bytes"));
     const previous = previousNet.get(name);
     let rxBytesPerSec = null;
     let txBytesPerSec = null;
@@ -2592,11 +2942,11 @@ function readNetwork() {
     if (rxTotalBytes !== null && txTotalBytes !== null) {
       previousNet.set(name, { rx: rxTotalBytes, tx: txTotalBytes, at: now });
     }
-    const speed = readCounter(path6.join(NET_DIR, name, "speed"));
+    const speed = readCounter(path7.join(NET_DIR, name, "speed"));
     result.push({
       name,
       addresses: interfaceAddresses(name),
-      state: readText(path6.join(NET_DIR, name, "operstate")),
+      state: readText(path7.join(NET_DIR, name, "operstate")),
       speedMbps: speed !== null && speed > 0 ? speed : null,
       rxBytesPerSec,
       txBytesPerSec,
@@ -2608,7 +2958,7 @@ function readNetwork() {
 }
 function databaseBytes() {
   try {
-    return fs5.statSync(path6.join(process.cwd(), "playout.db")).size;
+    return fs5.statSync(path7.join(process.cwd(), "playout.db")).size;
   } catch {
     return null;
   }
@@ -2764,6 +3114,7 @@ var appRouter = router({
         return {
           ...ch,
           status: state?.status ?? ch.status,
+          currentEpisodeIndex: state?.currentEpisodeIndex ?? ch.currentEpisodeIndex,
           currentEpisodeName: state?.currentEpisodeName ?? ch.currentEpisodeName ?? "",
           elapsedSeconds: state?.elapsedSeconds ?? ch.elapsedSeconds,
           totalSeconds: state?.totalSeconds ?? ch.totalSeconds
@@ -2779,6 +3130,7 @@ var appRouter = router({
       return {
         ...ch,
         status: state?.status ?? ch.status,
+        currentEpisodeIndex: state?.currentEpisodeIndex ?? ch.currentEpisodeIndex,
         currentEpisodeName: state?.currentEpisodeName ?? ch.currentEpisodeName ?? "",
         elapsedSeconds: state?.elapsedSeconds ?? ch.elapsedSeconds,
         totalSeconds: state?.totalSeconds ?? ch.totalSeconds
@@ -2787,7 +3139,7 @@ var appRouter = router({
     create: publicProcedure.input(
       z2.object({
         name: z2.string().trim().min(1, "Channel name is required").max(60),
-        channelNumber: z2.number().int().min(1).max(64).optional(),
+        channelNumber: z2.number().int().min(1).max(1e3).optional(),
         folderPath: z2.string().optional()
       })
     ).mutation(async ({ input }) => {
@@ -2805,10 +3157,11 @@ var appRouter = router({
           message: `Channel number ${channelNumber} is already in use`
         });
       }
+      const uploadFolder = await ensureChannelUploadFolder(channelNumber);
       await db.insert(channels).values({
         name: input.name,
         channelNumber,
-        folderPath: input.folderPath?.trim() || null,
+        folderPath: input.folderPath?.trim() || uploadFolder || null,
         status: "idle"
       });
       const [created] = await db.select({ id: channels.id, channelNumber: channels.channelNumber }).from(channels).where(eq6(channels.channelNumber, channelNumber)).limit(1);
@@ -2855,6 +3208,18 @@ var appRouter = router({
     restart: publicProcedure.input(z2.object({ id: z2.number() })).mutation(async ({ input }) => {
       return streamEngine.restartChannel(input.id);
     }),
+    skipEpisode: publicProcedure.input(z2.object({ id: z2.number() })).mutation(async ({ input }) => {
+      return streamEngine.skipEpisode(input.id);
+    }),
+    playEpisode: publicProcedure.input(z2.object({ id: z2.number(), episodeId: z2.number() })).mutation(async ({ input }) => {
+      return streamEngine.playEpisode(input.id, input.episodeId);
+    }),
+    resume: publicProcedure.input(z2.object({ id: z2.number() })).mutation(async ({ input }) => {
+      return streamEngine.resumeChannel(input.id);
+    }),
+    resumeAll: publicProcedure.mutation(async () => {
+      return streamEngine.resumeAll();
+    }),
     startAll: publicProcedure.mutation(async () => {
       await streamEngine.startAll();
       return { success: true };
@@ -2872,7 +3237,9 @@ var appRouter = router({
     list: publicProcedure.input(z2.object({ channelId: z2.number() })).query(async ({ input }) => {
       const db = getDb();
       if (!db) return [];
-      return db.select().from(episodes).where(eq6(episodes.channelId, input.channelId)).orderBy(asc3(episodes.sortOrder));
+      const logoApplied = streamEngine.isLogoOverlayEnabled();
+      const rows = await db.select().from(episodes).where(eq6(episodes.channelId, input.channelId)).orderBy(asc3(episodes.sortOrder));
+      return rows.map((ep) => ({ ...ep, logoApplied }));
     }),
     add: publicProcedure.input(
       z2.object({
@@ -2886,6 +3253,7 @@ var appRouter = router({
       const db = getDb();
       if (!db) throw new TRPCError3({ code: "INTERNAL_SERVER_ERROR" });
       await db.insert(episodes).values(input);
+      streamEngine.schedulePlaylistRefresh(input.channelId);
       return { success: true };
     }),
     addBatch: publicProcedure.input(
@@ -2932,6 +3300,7 @@ var appRouter = router({
         );
       }
       await streamEngine.addLog(input.channelId, "info", `Playlist updated: ${input.files.length} episodes`);
+      streamEngine.schedulePlaylistRefresh(input.channelId);
       return { success: true };
     }),
     // One-time cleanup for playlists imported before conversion existed:
@@ -3105,7 +3474,7 @@ var appRouter = router({
         const files = await readdir(input.folderPath);
         scannedFiles = files.filter((f) => isVideoFile(f)).sort().map((f) => ({
           filename: f,
-          filePath: join6(input.folderPath, f)
+          filePath: join7(input.folderPath, f)
         }));
       } catch {
         throw new TRPCError3({ code: "BAD_REQUEST", message: `Cannot read folder: ${input.folderPath}` });
@@ -3149,6 +3518,7 @@ var appRouter = router({
         "info",
         `Folder scan: ${newFiles.length} new episodes added, ${skipped} already existed (folder: ${input.folderPath})`
       );
+      if (newFiles.length > 0) streamEngine.schedulePlaylistRefresh(input.channelId);
       return { added: newFiles.length, skipped, total: scannedFiles.length };
     }),
     clearAll: publicProcedure.input(z2.object({ channelId: z2.number() })).mutation(async ({ input }) => {
@@ -3344,7 +3714,7 @@ var appRouter = router({
           if (candidates.has(name)) continue;
           let mac = "";
           try {
-            mac = (await readFile(`/sys/class/net/${name}/address`, "utf8")).trim();
+            mac = (await readFile2(`/sys/class/net/${name}/address`, "utf8")).trim();
           } catch {
           }
           candidates.set(name, mac);
@@ -3478,7 +3848,7 @@ var appRouter = router({
         const files = await readdir(input.folderPath);
         const videoFiles = files.filter((f) => isVideoFile(f)).map((f) => ({
           filename: f,
-          filePath: join6(input.folderPath, f)
+          filePath: join7(input.folderPath, f)
         }));
         const probed = [];
         for (const file of videoFiles) {
@@ -3567,7 +3937,7 @@ async function createContext(opts) {
 import express from "express";
 import fs7 from "fs";
 import { nanoid } from "nanoid";
-import path8 from "path";
+import path9 from "path";
 import { createServer as createViteServer } from "vite";
 
 // vite.config.ts
@@ -3575,11 +3945,11 @@ import { jsxLocPlugin } from "@builder.io/vite-plugin-jsx-loc";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import fs6 from "node:fs";
-import path7 from "node:path";
+import path8 from "node:path";
 import { defineConfig } from "vite";
 import { vitePluginManusRuntime } from "vite-plugin-manus-runtime";
 var PROJECT_ROOT = import.meta.dirname;
-var LOG_DIR = path7.join(PROJECT_ROOT, ".manus-logs");
+var LOG_DIR = path8.join(PROJECT_ROOT, ".manus-logs");
 var MAX_LOG_SIZE_BYTES = 1 * 1024 * 1024;
 var TRIM_TARGET_BYTES = Math.floor(MAX_LOG_SIZE_BYTES * 0.6);
 function ensureLogDir() {
@@ -3610,7 +3980,7 @@ function trimLogFile(logPath, maxSize) {
 function writeToLogFile(source, entries) {
   if (entries.length === 0) return;
   ensureLogDir();
-  const logPath = path7.join(LOG_DIR, `${source}.log`);
+  const logPath = path8.join(LOG_DIR, `${source}.log`);
   const lines = entries.map((entry) => {
     const ts = (/* @__PURE__ */ new Date()).toISOString();
     return `[${ts}] ${JSON.stringify(entry)}`;
@@ -3690,16 +4060,16 @@ var vite_config_default = defineConfig({
   plugins,
   resolve: {
     alias: {
-      "@": path7.resolve(import.meta.dirname, "client", "src"),
-      "@shared": path7.resolve(import.meta.dirname, "shared"),
-      "@assets": path7.resolve(import.meta.dirname, "attached_assets")
+      "@": path8.resolve(import.meta.dirname, "client", "src"),
+      "@shared": path8.resolve(import.meta.dirname, "shared"),
+      "@assets": path8.resolve(import.meta.dirname, "attached_assets")
     }
   },
-  envDir: path7.resolve(import.meta.dirname),
-  root: path7.resolve(import.meta.dirname, "client"),
-  publicDir: path7.resolve(import.meta.dirname, "client", "public"),
+  envDir: path8.resolve(import.meta.dirname),
+  root: path8.resolve(import.meta.dirname, "client"),
+  publicDir: path8.resolve(import.meta.dirname, "client", "public"),
   build: {
-    outDir: path7.resolve(import.meta.dirname, "dist/public"),
+    outDir: path8.resolve(import.meta.dirname, "dist/public"),
     emptyOutDir: true
   },
   server: {
@@ -3737,7 +4107,7 @@ async function setupVite(app, server) {
   app.use("*", async (req, res, next) => {
     const url = req.originalUrl;
     try {
-      const clientTemplate = path8.resolve(
+      const clientTemplate = path9.resolve(
         import.meta.dirname,
         "../..",
         "client",
@@ -3757,7 +4127,7 @@ async function setupVite(app, server) {
   });
 }
 function serveStatic(app) {
-  const distPath = process.env.NODE_ENV === "development" ? path8.resolve(import.meta.dirname, "../..", "dist", "public") : path8.resolve(import.meta.dirname, "public");
+  const distPath = process.env.NODE_ENV === "development" ? path9.resolve(import.meta.dirname, "../..", "dist", "public") : path9.resolve(import.meta.dirname, "public");
   if (!fs7.existsSync(distPath)) {
     console.error(
       `Could not find the build directory: ${distPath}, make sure to build the client first`
@@ -3765,7 +4135,7 @@ function serveStatic(app) {
   }
   app.use(express.static(distPath));
   app.use("*", (_req, res) => {
-    res.sendFile(path8.resolve(distPath, "index.html"));
+    res.sendFile(path9.resolve(distPath, "index.html"));
   });
 }
 
@@ -4002,12 +4372,12 @@ async function initDatabase() {
 
 // server/_core/index.ts
 function isPortAvailable(port) {
-  return new Promise((resolve) => {
+  return new Promise((resolve2) => {
     const server = net.createServer();
     server.listen(port, () => {
-      server.close(() => resolve(true));
+      server.close(() => resolve2(true));
     });
-    server.on("error", () => resolve(false));
+    server.on("error", () => resolve2(false));
   });
 }
 async function findAvailablePort(startPort = 3e3) {
@@ -4018,7 +4388,7 @@ async function findAvailablePort(startPort = 3e3) {
   }
   throw new Error(`No available port found starting from ${startPort}`);
 }
-var LOCK_FILE = path9.join(process.cwd(), ".playout.lock");
+var LOCK_FILE = path10.join(process.cwd(), ".playout.lock");
 function acquireInstanceLock() {
   const lockPid = () => {
     try {
@@ -4095,4 +4465,7 @@ async function startServer() {
     console.log(`Server running on http://localhost:${port}/`);
   });
 }
+process.on("unhandledRejection", (reason) => {
+  console.error("[Process] Unhandled promise rejection:", reason);
+});
 startServer().catch(console.error);

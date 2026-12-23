@@ -3,6 +3,7 @@ import { Link } from "wouter";
 import { Badge } from "@/components/ui/badge";
 import { Radio } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { vlcUrlFor } from "@/lib/vlcUrl";
 
 function formatBytes(bytes: number) {
   if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(2)} GB`;
@@ -45,7 +46,7 @@ export default function OutputsPage() {
     const rate = rates.get(ch.id);
     // Sending = FFmpeg is writing bytes to the output right now
     const sending = ch.status === "active" && live?.status === "active" && rate !== undefined && rate > 0;
-    return { ch, cfg, live, rate, sending };
+    return { ch, cfg, live, rate, sending, vlc: vlcUrlFor(cfg) };
   });
 
   return (
@@ -64,6 +65,7 @@ export default function OutputsPage() {
             <tr>
               <th className="px-4 py-2.5 font-medium">Channel</th>
               <th className="px-4 py-2.5 font-medium">Destination</th>
+              <th className="px-4 py-2.5 font-medium">VLC</th>
               <th className="px-4 py-2.5 font-medium">Protocol</th>
               <th className="px-4 py-2.5 font-medium">Leaving via</th>
               <th className="px-4 py-2.5 font-medium">Sent</th>
@@ -73,20 +75,23 @@ export default function OutputsPage() {
           <tbody>
             {rows.length === 0 && (
               <tr>
-                <td colSpan={6} className="px-4 py-6 text-center text-muted-foreground">
+                <td colSpan={7} className="px-4 py-6 text-center text-muted-foreground">
                   No channels yet.
                 </td>
               </tr>
             )}
-            {rows.map(({ ch, cfg, live, rate, sending }) => (
+            {rows.map(({ ch, cfg, live, rate, sending, vlc }) => (
               <tr key={ch.id} className="border-t border-border">
                 <td className="px-4 py-2.5">
                   <Link href={`/channels/${ch.id}`} className="hover:underline">
                     {ch.channelNumber}. {ch.name}
                   </Link>
                 </td>
-                <td className="px-4 py-2.5 font-mono">
+                <td className="px-4 py-2.5 font-mono text-muted-foreground">
                   {cfg?.outputIp && cfg?.outputPort ? `${cfg.outputIp}:${cfg.outputPort}` : "—"}
+                </td>
+                <td className="px-4 py-2.5 font-mono text-muted-foreground">
+                  {vlc ?? "—"}
                 </td>
                 <td className="px-4 py-2.5 font-mono uppercase text-muted-foreground">
                   {cfg?.protocol ?? "—"}

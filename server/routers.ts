@@ -20,6 +20,7 @@ import { streamEngine } from "./streamEngine";
 import { probeDurationSeconds } from "./mediaProbe";
 import { isVideoFile } from "./mediaTypes";
 import { preparePlayableFile, referenceRasterForChannel, type Raster } from "./mediaIngest";
+import { ensureChannelUploadFolder } from "./uploadPaths";
 import { TRPCError } from "@trpc/server";
 import {
   findLocalTarget,
@@ -188,6 +189,7 @@ export const appRouter = router({
         return {
           ...ch,
           status: state?.status ?? ch.status,
+          currentEpisodeIndex: state?.currentEpisodeIndex ?? ch.currentEpisodeIndex,
           currentEpisodeName: state?.currentEpisodeName ?? ch.currentEpisodeName ?? "",
           elapsedSeconds: state?.elapsedSeconds ?? ch.elapsedSeconds,
           totalSeconds: state?.totalSeconds ?? ch.totalSeconds,
@@ -204,6 +206,7 @@ export const appRouter = router({
       return {
         ...ch,
         status: state?.status ?? ch.status,
+        currentEpisodeIndex: state?.currentEpisodeIndex ?? ch.currentEpisodeIndex,
         currentEpisodeName: state?.currentEpisodeName ?? ch.currentEpisodeName ?? "",
         elapsedSeconds: state?.elapsedSeconds ?? ch.elapsedSeconds,
         totalSeconds: state?.totalSeconds ?? ch.totalSeconds,
@@ -214,7 +217,7 @@ export const appRouter = router({
       .input(
         z.object({
           name: z.string().trim().min(1, "Channel name is required").max(60),
-          channelNumber: z.number().int().min(1).max(64).optional(),
+          channelNumber: z.number().int().min(1).max(1000).optional(),
           folderPath: z.string().optional(),
         })
       )
@@ -236,10 +239,14 @@ export const appRouter = router({
           });
         }
 
+        // Create the channel's upload folder immediately when the NAS upload root
+        // is available; otherwise keep the configured root null so uploads still
+        // use the fallback per-channel path.
+        const uploadFolder = await ensureChannelUploadFolder(channelNumber);
         await db.insert(channels).values({
           name: input.name,
           channelNumber,
-          folderPath: input.folderPath?.trim() || null,
+          folderPath: input.folderPath?.trim() || uploadFolder || null,
           status: "idle",
         });
 
@@ -319,6 +326,28 @@ export const appRouter = router({
         return streamEngine.restartChannel(input.id);
       }),
 
+    skipEpisode: publicProcedure
+      .input(z.object({ id: z.number() }))
+      .mutation(async ({ input }) => {
+        return streamEngine.skipEpisode(input.id);
+      }),
+
+    playEpisode: publicProcedure
+      .input(z.object({ id: z.number(), episodeId: z.number() }))
+      .mutation(async ({ input }) => {
+        return streamEngine.playEpisode(input.id, input.episodeId);
+      }),
+
+    resume: publicProcedure
+      .input(z.object({ id: z.number() }))
+      .mutation(async ({ input }) => {
+        return streamEngine.resumeChannel(input.id);
+      }),
+
+    resumeAll: publicProcedure.mutation(async () => {
+      return streamEngine.resumeAll();
+    }),
+
     startAll: publicProcedure.mutation(async () => {
       await streamEngine.startAll();
       return { success: true };
@@ -341,11 +370,13 @@ export const appRouter = router({
       .query(async ({ input }) => {
         const db = getDb();
         if (!db) return [];
-        return db
+        const logoApplied = streamEngine.isLogoOverlayEnabled();
+        const rows = await db
           .select()
           .from(episodes)
           .where(eq(episodes.channelId, input.channelId))
           .orderBy(asc(episodes.sortOrder));
+        return rows.map((ep) => ({ ...ep, logoApplied }));
       }),
 
     add: publicProcedure
@@ -362,6 +393,7 @@ export const appRouter = router({
         const db = getDb();
         if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
         await db.insert(episodes).values(input);
+        streamEngine.schedulePlaylistRefresh(input.channelId);
         return { success: true };
       }),
 
@@ -414,6 +446,7 @@ export const appRouter = router({
           );
         }
         await streamEngine.addLog(input.channelId, "info", `Playlist updated: ${input.files.length} episodes`);
+        streamEngine.schedulePlaylistRefresh(input.channelId);
         return { success: true };
       }),
 
@@ -705,6 +738,7 @@ export const appRouter = router({
           "info",
           `Folder scan: ${newFiles.length} new episodes added, ${skipped} already existed (folder: ${input.folderPath})`
         );
+        if (newFiles.length > 0) streamEngine.schedulePlaylistRefresh(input.channelId);
 
         return { added: newFiles.length, skipped, total: scannedFiles.length };
       }),

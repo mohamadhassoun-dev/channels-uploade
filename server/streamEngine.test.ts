@@ -202,6 +202,81 @@ describe("buildFfmpegArgs — concat playlist mode (useConcat=true)", () => {
   });
 });
 
+describe("buildFfmpegArgs — channel logo overlay", () => {
+  it("decodes the logo once and lets overlay repeat the last frame forever", () => {
+    const args = streamEngine.buildFfmpegArgs(
+      "/tmp/playlist.txt",
+      "192.168.0.101",
+      1234,
+      5,
+      "1080p",
+      "udp",
+      undefined,
+      true
+    );
+    const logoInputIdx = args.findIndex(
+      (arg, i) => arg === "-i" && String(args[i + 1]).endsWith("edenlink-logo.png")
+    );
+    expect(logoInputIdx).toBeGreaterThan(-1);
+    expect(args.slice(0, logoInputIdx)).not.toContain("-loop");
+    expect(args.slice(0, logoInputIdx)).not.toContain("-framerate");
+    const filterGraph = args[args.indexOf("-filter_complex") + 1];
+    expect(filterGraph).toContain("format=rgba[logo]");
+    expect(filterGraph).not.toContain("loop=loop=-1");
+    expect(filterGraph).toMatch(
+      /\[vbase\]\[logo\]overlay=\d+:\d+:eof_action=repeat:repeatlast=1\[vout\]/
+    );
+  });
+});
+
+describe("buildFfmpegArgs — logo coverage for all 1000 channels", () => {
+  it("adds the same low-CPU logo overlay to channel 1 through 1000", () => {
+    const resolutions = ["1080p", "720p", "SD"] as const;
+    const failures: string[] = [];
+
+    for (let channelNumber = 1; channelNumber <= 1000; channelNumber++) {
+      const args = streamEngine.buildFfmpegArgs(
+        `/tmp/playout_ch${channelNumber}.txt`,
+        `239.100.${Math.floor((channelNumber - 1) / 250)}.${((channelNumber - 1) % 250) + 1}`,
+        1234 + (channelNumber % 1000),
+        5,
+        resolutions[(channelNumber - 1) % resolutions.length],
+        "udp",
+        "192.168.100.79",
+        true,
+        channelNumber % 2 === 0
+      );
+      const logoInputIndices = args
+        .map((arg, i) => (arg === "-i" && String(args[i + 1]).endsWith("edenlink-logo.png") ? i : -1))
+        .filter((i) => i >= 0);
+      if (logoInputIndices.length !== 1) {
+        failures.push(`channel ${channelNumber}: logo input count ${logoInputIndices.length}`);
+        continue;
+      }
+      const logoInputIdx = logoInputIndices[0];
+      if (args.slice(0, logoInputIdx).includes("-loop") || args.slice(0, logoInputIdx).includes("-framerate")) {
+        failures.push(`channel ${channelNumber}: logo uses expensive input loop`);
+      }
+      const filterGraph = args[args.indexOf("-filter_complex") + 1] ?? "";
+      if (!filterGraph.includes("format=rgba[logo]")) {
+        failures.push(`channel ${channelNumber}: missing single-decode logo input`);
+      }
+      if (filterGraph.includes("loop=loop=-1")) {
+        failures.push(`channel ${channelNumber}: uses stateful loop filter`);
+      }
+      if (
+        !/\[vbase\]\[logo\]overlay=\d+:\d+:eof_action=repeat:repeatlast=1\[vout\]/.test(
+          filterGraph
+        )
+      ) {
+        failures.push(`channel ${channelNumber}: missing persistent logo overlay`);
+      }
+    }
+
+    expect(failures).toEqual([]);
+  });
+});
+
 // ─── isFatalExit ──────────────────────────────────────────────────────────────
 
 describe("isFatalExit — error classification", () => {

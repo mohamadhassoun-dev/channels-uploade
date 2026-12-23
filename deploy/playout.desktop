@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=PlayoutServer
+GenericName=Playout Server
+Comment=Run the playout server and open the dashboard
+Exec=/home/playout/channels-uploade/deploy/run-playout.sh
+Icon=/home/playout/channels-uploade/deploy/playout-icon.svg
+Terminal=false
+Categories=AudioVideo;Player;
+Keywords=playout;stream;channels;dvbc;
+StartupNotify=true

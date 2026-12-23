@@ -21,6 +21,8 @@ import { probeMedia, type MediaInfo } from "./mediaProbe";
 export interface Raster {
   width: number;
   height: number;
+  videoTimeBase?: string | null;
+  audioTimeBase?: string | null;
 }
 
 export interface PlayableFile {
@@ -35,12 +37,34 @@ export interface PlayableFile {
 /** H.264 + AAC/MP3 is what the concat playlist can play back reliably. */
 const CONCAT_SAFE_VIDEO = new Set(["h264"]);
 const CONCAT_SAFE_AUDIO = new Set(["aac", "mp3"]);
+// Used only when the channel has no first episode to take a reference from.
+const DEFAULT_VIDEO_TIME_BASE = "1/90000";
+const DEFAULT_AUDIO_TIME_BASE = "1/48000";
 
+/** Turn an ffprobe time base ("1/90000") into its denominator (90000). */
+function timeBaseDenominator(timeBase: string | null | undefined, fallback: number): number {
+  if (!timeBase) return fallback;
+  const match = /^(\d+)\/(\d+)$/.exec(timeBase);
+  if (!match) return fallback;
+  const numerator = Number(match[1]);
+  const denominator = Number(match[2]);
+  return numerator === 1 && denominator > 0 ? denominator : fallback;
+}
+
+/**
+ * The concat demuxer applies the first file's stream timebases to every later
+ * file. Mixing e.g. a 1/90000 video track with a libx264 default 1/12800 track
+ * makes video timestamps jump ~7× off at the boundary and freezes the picture
+ * while audio keeps playing. Every file must match the channel's first episode.
+ */
 export function isConcatSafe(info: MediaInfo, reference?: Raster): boolean {
   if (!info.hasVideo || !info.videoCodec) return false;
   if (!CONCAT_SAFE_VIDEO.has(info.videoCodec)) return false;
   if (info.audioCodec && !CONCAT_SAFE_AUDIO.has(info.audioCodec)) return false;
-  if (reference && (info.width !== reference.width || info.height !== reference.height)) {
+  if (!reference) return true;
+  if (info.width !== reference.width || info.height !== reference.height) return false;
+  if (reference.videoTimeBase && info.videoTimeBase !== reference.videoTimeBase) return false;
+  if (reference.audioTimeBase && info.audioCodec && info.audioTimeBase !== reference.audioTimeBase) {
     return false;
   }
   return true;
@@ -118,6 +142,22 @@ export async function transcodeForPlayout(
 ): Promise<void> {
   await mkdir(path.dirname(outputPath), { recursive: true });
 
+  const raster = reference ?? (info.width && info.height ? { width: info.width, height: info.height } : null);
+  // When the H.264 stream already matches the channel raster, only the
+  // container timescale/audio need fixing: copy the video untouched instead of
+  // re-encoding hours of footage. This keeps timebase normalization fast.
+  const copyVideo =
+    info.videoCodec === "h264" &&
+    (!reference || (info.width === reference.width && info.height === reference.height));
+  const targetVideoTimescale = timeBaseDenominator(
+    reference?.videoTimeBase,
+    timeBaseDenominator(DEFAULT_VIDEO_TIME_BASE, 90000)
+  );
+  const targetAudioRate = timeBaseDenominator(
+    reference?.audioTimeBase,
+    timeBaseDenominator(DEFAULT_AUDIO_TIME_BASE, 48000)
+  );
+
   const args = [
     "-y",
     "-hide_banner",
@@ -125,29 +165,40 @@ export async function transcodeForPlayout(
     "error",
     "-i",
     sourcePath,
-    "-c:v",
-    "libx264",
-    "-preset",
-    "veryfast",
-    "-crf",
-    "21",
-    "-pix_fmt",
-    "yuv420p",
-    "-profile:v",
-    "baseline",
-    "-level:v",
-    "4.0",
-    "-r",
-    "25",
-    "-g",
-    "50",
+    "-map",
+    "0:v:0",
+    "-map",
+    "0:a:0?",
+    "-sn",
+    "-dn",
   ];
 
-  const raster = reference ?? (info.width && info.height ? { width: info.width, height: info.height } : null);
-  if (raster) args.push("-s", `${raster.width}x${raster.height}`);
+  if (copyVideo) {
+    args.push("-c:v", "copy");
+  } else {
+    args.push(
+      "-c:v",
+      "libx264",
+      "-preset",
+      "veryfast",
+      "-crf",
+      "21",
+      "-pix_fmt",
+      "yuv420p",
+      "-profile:v",
+      "baseline",
+      "-level:v",
+      "4.0",
+      "-r",
+      "25",
+      "-g",
+      "50"
+    );
+    if (raster) args.push("-s", `${raster.width}x${raster.height}`);
+  }
 
   if (info.audioCodec) {
-    args.push("-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2");
+    args.push("-c:a", "aac", "-b:a", "192k", "-ar", String(targetAudioRate), "-ac", "2");
   } else {
     args.push("-an");
   }
@@ -155,7 +206,13 @@ export async function transcodeForPlayout(
   // Encode to a temp name and rename on success: a killed conversion must not
   // leave a truncated file behind that later imports would reuse as complete.
   const tempPath = `${outputPath}.part.mp4`;
-  args.push("-movflags", "+faststart", tempPath);
+  args.push(
+    "-video_track_timescale",
+    String(targetVideoTimescale),
+    "-movflags",
+    "+faststart",
+    tempPath
+  );
   const durationSeconds = info.durationSeconds;
   const reportProgress =
     onProgress && durationSeconds > 0
@@ -185,7 +242,15 @@ export async function preparePlayableFile(
     throw new Error(`no video stream found — ${path.basename(filePath)} is not a playable video`);
   }
 
-  const raster = info.width && info.height ? { width: info.width, height: info.height } : null;
+  const raster =
+    info.width && info.height
+      ? {
+          width: info.width,
+          height: info.height,
+          videoTimeBase: info.videoTimeBase,
+          audioTimeBase: info.audioTimeBase,
+        }
+      : null;
   if (isConcatSafe(info, reference)) {
     return { path: filePath, durationSeconds: info.durationSeconds, transcoded: false, raster };
   }
@@ -207,9 +272,15 @@ export async function preparePlayableFile(
     path: outputPath,
     durationSeconds: converted.durationSeconds || info.durationSeconds,
     transcoded: true,
-    raster: converted.width && converted.height
-      ? { width: converted.width, height: converted.height }
-      : raster,
+    raster:
+      converted.width && converted.height
+        ? {
+            width: converted.width,
+            height: converted.height,
+            videoTimeBase: converted.videoTimeBase,
+            audioTimeBase: converted.audioTimeBase,
+          }
+        : raster,
   };
 }
 
@@ -228,5 +299,12 @@ export async function referenceRasterForChannel(channelId: number): Promise<Rast
   if (!first?.filePath) return undefined;
 
   const info = await probeMedia(first.filePath);
-  return info.width && info.height ? { width: info.width, height: info.height } : undefined;
+  return info.width && info.height
+    ? {
+        width: info.width,
+        height: info.height,
+        videoTimeBase: info.videoTimeBase,
+        audioTimeBase: info.audioTimeBase,
+      }
+    : undefined;
 }

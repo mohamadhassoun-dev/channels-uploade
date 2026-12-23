@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { trpc } from "@/lib/trpc";
+import { isUnicastDestination, vlcUrlFor } from "@/lib/vlcUrl";
 import { Link } from "wouter";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -23,10 +24,23 @@ import {
   WifiOff,
   AlertCircle,
   Loader2,
+  Pause,
   Pencil,
   Plus,
+  Power,
+  Search,
   Trash2,
+  ChevronLeft,
+  SkipForward,
+  ListVideo,
 } from "lucide-react";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -39,14 +53,17 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 
-function StatusBadge({ status }: { status: string }) {
-  const config = {
-    active: { label: "LIVE", className: "status-active border" },
-    idle: { label: "IDLE", className: "status-idle border" },
-    error: { label: "ERROR", className: "status-error border" },
-    starting: { label: "STARTING", className: "status-starting border" },
-    stopping: { label: "STOPPING", className: "status-stopping border" },
-  }[status] ?? { label: status.toUpperCase(), className: "status-idle border" };
+function StatusBadge({ status, paused }: { status: string; paused?: boolean }) {
+  const key = paused && status === "idle" ? "paused" : status;
+  const config =
+    {
+      active: { label: "LIVE", className: "status-active border" },
+      idle: { label: "IDLE", className: "status-idle border" },
+      paused: { label: "PAUSED", className: "border-amber-500/40 bg-amber-500/10 text-amber-600" },
+      error: { label: "ERROR", className: "status-error border" },
+      starting: { label: "STARTING", className: "status-starting border" },
+      stopping: { label: "STOPPING", className: "status-stopping border" },
+    }[key] ?? { label: key.toUpperCase(), className: "status-idle border" };
 
   return (
     <span
@@ -55,15 +72,15 @@ function StatusBadge({ status }: { status: string }) {
         config.className
       )}
     >
-      {status === "active" && <span className="w-1.5 h-1.5 rounded-full bg-current pulse-dot" />}
-      {status === "error" && <AlertCircle className="w-3 h-3" />}
-      {status === "starting" && <Loader2 className="w-3 h-3 animate-spin" />}
+      {key === "active" && <span className="w-1.5 h-1.5 rounded-full bg-current pulse-dot" />}
+      {key === "error" && <AlertCircle className="w-3 h-3" />}
+      {key === "starting" && <Loader2 className="w-3 h-3 animate-spin" />}
       {config.label}
     </span>
   );
 }
 
-function ChannelCard({ channel }: { channel: any }) {
+function ChannelCard({ channel, warnings }: { channel: any; warnings: string[] }) {
   const utils = trpc.useUtils();
   // Inline rename
   const [editingName, setEditingName] = useState(false);
@@ -105,6 +122,36 @@ function ChannelCard({ channel }: { channel: any }) {
     },
     onError: (e) => toast.error(e.message),
   });
+  const resumeMut = trpc.channels.resume.useMutation({
+    onSuccess: (r) => {
+      toast.success(r.message);
+      utils.channels.list.invalidate();
+      utils.channels.liveStates.invalidate();
+    },
+    onError: (e) => toast.error(e.message),
+  });
+  const skipMut = trpc.channels.skipEpisode.useMutation({
+    onSuccess: (r) => {
+      toast.success(r.message);
+      utils.channels.list.invalidate();
+      utils.channels.liveStates.invalidate();
+    },
+    onError: (e) => toast.error(e.message),
+  });
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const playEpisodeMut = trpc.channels.playEpisode.useMutation({
+    onSuccess: (r) => {
+      toast.success(r.message);
+      setPickerOpen(false);
+      utils.channels.list.invalidate();
+      utils.channels.liveStates.invalidate();
+    },
+    onError: (e) => toast.error(e.message),
+  });
+  const { data: pickerEps, isLoading: pickerLoading } = trpc.episodes.list.useQuery(
+    { channelId: channel.id },
+    { enabled: pickerOpen }
+  );
   const deleteMut = trpc.channels.delete.useMutation({
     onSuccess: (r) => {
       toast.success(`Channel ${r.channelNumber} deleted`);
@@ -126,10 +173,7 @@ function ChannelCard({ channel }: { channel: any }) {
     },
     onError: (e) => toast.error(e.message),
   });
-  const { data: liveStates } = trpc.channels.liveStates.useQuery(undefined, {
-    refetchInterval: 3000,
-  });
-  const warnings = liveStates?.find((s) => s.channelId === channel.id)?.warnings ?? [];
+  const vlcUrl = vlcUrlFor(config);
 
   const progress =
     channel.totalSeconds > 0
@@ -142,10 +186,22 @@ function ChannelCard({ channel }: { channel: any }) {
     return `${m}:${sec.toString().padStart(2, "0")}`;
   };
 
+  // Resume positions span the whole playlist (hours), so use h:mm:ss here.
+  const formatHMS = (s: number) => {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = Math.floor(s % 60);
+    return h > 0
+      ? `${h}:${m.toString().padStart(2, "0")}:${sec.toString().padStart(2, "0")}`
+      : `${m}:${sec.toString().padStart(2, "0")}`;
+  };
+
   const isActive = channel.status === "active";
   const isIdle = channel.status === "idle";
   const isError = channel.status === "error";
   const isBusy = channel.status === "starting" || channel.status === "stopping";
+  // A stopped channel keeps its position, so it can continue from there.
+  const canResume = !isActive && !isBusy && channel.elapsedSeconds > 0 && channel.totalSeconds > 0;
 
   return (
     <div
@@ -252,12 +308,8 @@ function ChannelCard({ channel }: { channel: any }) {
                     </>
                   ) : (
                     <>
-                      <span title="Open this in VLC: Media → Open Network Stream">
-                        {config.secondaryIp && config.secondaryPort
-                          ? `VLC: udp://@${config.secondaryIp}:${config.secondaryPort}`
-                          : config.outputIp && config.outputPort
-                            ? `VLC: udp://@${config.outputIp}:${config.outputPort}`
-                            : "VLC: not set"}
+                      <span title={isUnicastDestination(config) ? `Unicast destination — play this on ${config.outputIp ?? config.secondaryIp} only` : `Multicast group — VLC and the modulator on the same network join ${config.secondaryIp ?? config.outputIp}:${config.secondaryPort ?? config.outputPort}, the same IP and port`}>
+                        {vlcUrl ? `VLC: ${vlcUrl}` : "VLC: not set"}
                       </span>
                       <button
                         onClick={() => {
@@ -276,7 +328,7 @@ function ChannelCard({ channel }: { channel: any }) {
             </div>
           </div>
           <div className="flex items-center gap-1 shrink-0">
-            <StatusBadge status={channel.status} />
+            <StatusBadge status={channel.status} paused={canResume} />
             <AlertDialog>
               <AlertDialogTrigger asChild>
                 <button
@@ -349,6 +401,13 @@ function ChannelCard({ channel }: { channel: any }) {
                   <AlertCircle className="w-3 h-3 text-[var(--status-error)]" />
                   <span className="text-[var(--status-error)]">Stream error</span>
                 </>
+              ) : canResume ? (
+                <>
+                  <Clock className="w-3 h-3" />
+                  <span className="truncate" title={channel.currentEpisodeName}>
+                    Paused at {formatHMS(channel.elapsedSeconds)} — Resume continues here
+                  </span>
+                </>
               ) : (
                 <>
                   <WifiOff className="w-3 h-3" />
@@ -373,40 +432,99 @@ function ChannelCard({ channel }: { channel: any }) {
         {/* Controls */}
         <div className="flex items-center gap-2">
           {isIdle || isError ? (
-            <Button
-              size="sm"
-              className="flex-1 h-7 text-xs bg-primary/15 text-primary border border-primary/30 hover:bg-primary/25"
-              variant="outline"
-              onClick={() => startMut.mutate({ id: channel.id })}
-              disabled={startMut.isPending}
-            >
-              {startMut.isPending ? (
-                <Loader2 className="w-3 h-3 animate-spin" />
-              ) : (
-                <Play className="w-3 h-3" />
+            <div className="flex flex-1 items-center gap-1.5">
+              {canResume && (
+                <Button
+                  size="sm"
+                  className="flex-1 h-7 text-xs bg-primary/15 text-primary border border-primary/30 hover:bg-primary/25"
+                  variant="outline"
+                  title={`Continue from ${formatHMS(channel.elapsedSeconds)}`}
+                  onClick={() => resumeMut.mutate({ id: channel.id })}
+                  disabled={resumeMut.isPending}
+                >
+                  {resumeMut.isPending ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <PlayCircle className="w-3 h-3" />
+                  )}
+                  Resume
+                </Button>
               )}
-              Start
-            </Button>
+              <Button
+                size="sm"
+                className={cn(
+                  "h-7 text-xs bg-primary/15 text-primary border border-primary/30 hover:bg-primary/25",
+                  canResume ? "w-7 p-0 shrink-0" : "flex-1"
+                )}
+                variant="outline"
+                title={canResume ? "Start from episode 1" : undefined}
+                onClick={() => startMut.mutate({ id: channel.id })}
+                disabled={startMut.isPending}
+              >
+                {startMut.isPending ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Play className="w-3 h-3" />
+                )}
+                {!canResume && "Start"}
+              </Button>
+              <Button
+                size="sm"
+                className="h-7 w-7 p-0 shrink-0"
+                variant="outline"
+                title="Play a custom episode"
+                onClick={() => setPickerOpen(true)}
+                disabled={isBusy}
+              >
+                <ListVideo className="w-3 h-3" />
+              </Button>
+            </div>
           ) : isActive ? (
             <>
               <Button
                 size="sm"
                 className="flex-1 h-7 text-xs"
                 variant="outline"
+                title="Pause and keep the position — Resume continues here"
                 onClick={() => stopMut.mutate({ id: channel.id })}
                 disabled={stopMut.isPending}
               >
                 {stopMut.isPending ? (
                   <Loader2 className="w-3 h-3 animate-spin" />
                 ) : (
-                  <Square className="w-3 h-3" />
+                  <Pause className="w-3 h-3" />
                 )}
-                Stop
+                Pause
               </Button>
               <Button
                 size="sm"
                 className="h-7 w-7 p-0"
                 variant="outline"
+                title="Skip current episode and play next"
+                onClick={() => skipMut.mutate({ id: channel.id })}
+                disabled={skipMut.isPending}
+              >
+                {skipMut.isPending ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <SkipForward className="w-3 h-3" />
+                )}
+              </Button>
+              <Button
+                size="sm"
+                className="h-7 w-7 p-0"
+                variant="outline"
+                title="Play a custom episode"
+                onClick={() => setPickerOpen(true)}
+                disabled={isBusy}
+              >
+                <ListVideo className="w-3 h-3" />
+              </Button>
+              <Button
+                size="sm"
+                className="h-7 w-7 p-0"
+                variant="outline"
+                title="Restart channel"
                 onClick={() => restartMut.mutate({ id: channel.id })}
                 disabled={restartMut.isPending}
               >
@@ -431,6 +549,71 @@ function ChannelCard({ channel }: { channel: any }) {
           </Link>
         </div>
       </div>
+
+      {/* Custom episode picker — loaded only when opened */}
+      <Dialog open={pickerOpen} onOpenChange={setPickerOpen}>
+        <DialogContent className="sm:max-w-lg bg-card border-border">
+          <DialogHeader>
+            <DialogTitle className="text-base">
+              Play episode — Channel {channel.channelNumber}
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              Choose an episode to play now. The channel starts from the beginning of the selected episode.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="max-h-80 overflow-y-auto rounded-lg border border-border divide-y divide-border">
+            {pickerLoading ? (
+              <div className="flex items-center justify-center py-8 text-muted-foreground">
+                <Loader2 className="w-4 h-4 animate-spin" />
+              </div>
+            ) : !pickerEps || pickerEps.length === 0 ? (
+              <div className="py-8 text-center text-xs text-muted-foreground">
+                No episodes in this channel yet
+              </div>
+            ) : (
+              pickerEps.map((ep: any, i: number) => (
+                <button
+                  key={ep.id}
+                  type="button"
+                  onClick={() => playEpisodeMut.mutate({ id: channel.id, episodeId: ep.id })}
+                  disabled={playEpisodeMut.isPending}
+                  className="w-full flex items-center gap-3 px-3 py-2.5 text-left hover:bg-muted/50 transition-colors disabled:opacity-60"
+                >
+                  <span className="w-6 h-6 rounded bg-muted flex items-center justify-center text-[10px] font-mono text-muted-foreground shrink-0">
+                    {i + 1}
+                  </span>
+                  <span className="flex-1 min-w-0">
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <span className="block text-xs font-medium text-foreground truncate">
+                        {ep.filename}
+                      </span>
+                      {isActive && channel.currentEpisodeIndex === i && (
+                        <Badge
+                          variant="outline"
+                          className="text-[9px] px-1 py-0 h-4 shrink-0 font-normal border-[var(--status-active)]/50 text-[var(--status-active)]"
+                        >
+                          PLAYING
+                        </Badge>
+                      )}
+                    </span>
+                    <span className="block text-[10px] text-muted-foreground font-mono truncate">
+                      {ep.filePath}
+                    </span>
+                  </span>
+                  <span className="text-[10px] text-muted-foreground font-mono shrink-0">
+                    {formatTime(ep.durationSeconds)}
+                  </span>
+                  {playEpisodeMut.isPending ? (
+                    <Loader2 className="w-3 h-3 animate-spin text-primary shrink-0" />
+                  ) : (
+                    <Play className="w-3 h-3 text-primary shrink-0" />
+                  )}
+                </button>
+              ))
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -440,6 +623,19 @@ export default function ChannelsPage() {
     refetchInterval: 3000,
   });
   const utils = trpc.useUtils();
+  // One live-states subscription for the whole grid — 1000 cards must not each
+  // open their own 3s poll.
+  const { data: liveStates } = trpc.channels.liveStates.useQuery(undefined, {
+    refetchInterval: 3000,
+  });
+  const warningsByChannel = new Map((liveStates ?? []).map((s) => [s.channelId, s.warnings ?? []]));
+
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"all" | "active" | "paused" | "idle" | "error">(
+    "all"
+  );
+  const [page, setPage] = useState(0);
+  const PAGE_SIZE = 24;
 
   // Create channel form
   const [showCreate, setShowCreate] = useState(false);
@@ -462,8 +658,8 @@ export default function ChannelsPage() {
       return;
     }
     const num = newChannelNumber.trim() ? Number(newChannelNumber.trim()) : undefined;
-    if (num !== undefined && (!Number.isInteger(num) || num < 1 || num > 64)) {
-      toast.error("Channel number must be between 1 and 64");
+    if (num !== undefined && (!Number.isInteger(num) || num < 1 || num > 1000)) {
+      toast.error("Channel number must be between 1 and 1000");
       return;
     }
     createMut.mutate({ name, channelNumber: num });
@@ -476,26 +672,109 @@ export default function ChannelsPage() {
   });
   const stopAllMut = trpc.channels.stopAll.useMutation({
     onSuccess: () => {
-      toast.success("All channels stopped");
+      toast.success("All channels paused — Resume continues from their position");
       utils.channels.list.invalidate();
+      utils.channels.liveStates.invalidate();
     },
   });
+  const resumeAllMut = trpc.channels.resumeAll.useMutation({
+    onSuccess: (r) => {
+      toast.success(
+        r.resumed > 0
+          ? `Resuming ${r.resumed} channel${r.resumed > 1 ? "s" : ""} from the saved position`
+          : "Nothing to resume — no stopped channel has a saved position"
+      );
+      utils.channels.list.invalidate();
+      utils.channels.liveStates.invalidate();
+    },
+    onError: (e) => toast.error(e.message),
+  });
 
-  const activeCount = channelList?.filter((c) => c.status === "active").length ?? 0;
-  const errorCount = channelList?.filter((c) => c.status === "error").length ?? 0;
+  const allChannels = channelList ?? [];
+  const totalChannels = allChannels.length;
+  const isPaused = (c: any) =>
+    c.status === "idle" && c.elapsedSeconds > 0 && c.totalSeconds > 0;
+  const activeCount = allChannels.filter((c) => c.status === "active").length;
+  const errorCount = allChannels.filter((c) => c.status === "error").length;
+  const pausedCount = allChannels.filter(isPaused).length;
+  const idleCount = totalChannels - activeCount - errorCount - pausedCount;
+  const resumeableCount = allChannels.filter(
+    (c) => c.status !== "active" && c.status !== "starting" && c.status !== "stopping" && c.elapsedSeconds > 0 && c.totalSeconds > 0
+  ).length;
+
+  // Home-page power icon: one press puts the whole playout server on air.
+  // Paused channels continue from their position, idle ones start from the top.
+  const serverOnAir = activeCount > 0;
+  const allOnAir = totalChannels > 0 && activeCount === totalChannels;
+  const serverBusy = startAllMut.isPending || resumeAllMut.isPending;
+  const pressPower = async () => {
+    if (serverBusy) return;
+    if (resumeableCount > 0) await resumeAllMut.mutateAsync().catch(() => undefined);
+    await startAllMut.mutateAsync().catch(() => undefined);
+    utils.channels.liveStates.invalidate();
+  };
+
+  // Search by channel number ("347", "#347", "3" prefix) or by name.
+  const q = search.trim().toLowerCase();
+  const numeric = q.replace(/^#/, "");
+  const filtered = allChannels.filter((c) => {
+    const matchesStatus =
+      statusFilter === "all" ||
+      (statusFilter === "active" && c.status === "active") ||
+      (statusFilter === "paused" && isPaused(c)) ||
+      (statusFilter === "idle" && c.status === "idle" && !isPaused(c)) ||
+      (statusFilter === "error" && c.status === "error");
+    if (!matchesStatus) return false;
+    if (!q) return true;
+    if (/^\d+$/.test(numeric)) {
+      const n = String(c.channelNumber);
+      return n === numeric || n.startsWith(numeric) || c.name.toLowerCase().includes(q);
+    }
+    return c.name.toLowerCase().includes(q);
+  });
+  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const safePage = Math.min(page, pageCount - 1);
+  const visible = filtered.slice(safePage * PAGE_SIZE, safePage * PAGE_SIZE + PAGE_SIZE);
 
   return (
     <div className="p-6">
       {/* Page header */}
       <div className="flex items-center justify-between mb-6">
-        <div>
-          <h1 className="text-xl font-semibold text-foreground">Channel Dashboard</h1>
-          <p className="text-sm text-muted-foreground mt-0.5">
-            {activeCount} of {channelList?.length ?? 2} channels streaming
-            {errorCount > 0 && (
-              <span className="text-[var(--status-error)] ml-2">· {errorCount} error{errorCount > 1 ? "s" : ""}</span>
+        <div className="flex items-center gap-3">
+          <button
+            onClick={pressPower}
+            disabled={serverBusy || allOnAir || totalChannels === 0}
+            title={
+              allOnAir
+                ? "Server is on air — every channel is streaming"
+                : serverBusy
+                  ? "Starting the server…"
+                  : "Run the server — start every channel"
+            }
+            aria-label="Run the server"
+            className={cn(
+              "w-12 h-12 rounded-full border flex items-center justify-center shrink-0 transition-all duration-200",
+              serverOnAir
+                ? "border-[var(--status-active)]/50 bg-[var(--status-active)]/10 text-[var(--status-active)] glow-active"
+                : "border-border bg-card text-muted-foreground hover:text-primary hover:border-primary/40 hover:bg-primary/5",
+              (serverBusy || allOnAir || totalChannels === 0) && "opacity-80 cursor-default"
             )}
-          </p>
+          >
+            {serverBusy ? (
+              <Loader2 className="w-5 h-5 animate-spin" />
+            ) : (
+              <Power className="w-5 h-5" />
+            )}
+          </button>
+          <div>
+            <h1 className="text-xl font-semibold text-foreground">Channel Dashboard</h1>
+            <p className="text-sm text-muted-foreground mt-0.5">
+              {activeCount} of {totalChannels} channels streaming
+              {errorCount > 0 && (
+                <span className="text-[var(--status-error)] ml-2">· {errorCount} error{errorCount > 1 ? "s" : ""}</span>
+              )}
+            </p>
+          </div>
         </div>
         <div className="flex items-center gap-2">
           <Button
@@ -518,12 +797,28 @@ export default function ChannelsPage() {
           <Button
             size="sm"
             variant="outline"
-            className="h-8 text-xs gap-1.5 text-[var(--status-error)] border-[var(--status-error)]/30 hover:bg-[var(--status-error)]/10"
+            className="h-8 text-xs gap-1.5"
+            onClick={() => resumeAllMut.mutate()}
+            disabled={resumeAllMut.isPending || resumeableCount === 0}
+            title="Continue every stopped channel from where it stopped"
+          >
+            {resumeAllMut.isPending ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <PlayCircle className="w-3.5 h-3.5" />
+            )}
+            Resume All
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8 text-xs gap-1.5"
+            title="Pause every live channel and keep its position"
             onClick={() => stopAllMut.mutate()}
             disabled={stopAllMut.isPending}
           >
             <StopCircle className="w-3.5 h-3.5" />
-            Stop All
+            Pause All
           </Button>
           <Button
             size="sm"
@@ -586,12 +881,54 @@ export default function ChannelsPage() {
         </div>
       )}
 
+      {/* Search + status filter */}
+      <div className="flex flex-wrap items-center gap-2 mb-4">
+        <div className="relative w-64">
+          <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
+          <Input
+            value={search}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(0);
+            }}
+            placeholder="Channel number or name — e.g. 347"
+            className="h-8 pl-8 text-xs bg-muted border-border"
+          />
+        </div>
+        {(
+          [
+            ["all", `All ${totalChannels}`],
+            ["active", `Live ${activeCount}`],
+            ["paused", `Paused ${pausedCount}`],
+            ["idle", `Idle ${idleCount}`],
+            ["error", `Errors ${errorCount}`],
+          ] as const
+        ).map(([key, label]) => (
+          <Button
+            key={key}
+            size="sm"
+            variant={statusFilter === key ? "default" : "outline"}
+            className={cn("h-8 text-xs", statusFilter === key && "bg-primary text-primary-foreground")}
+            onClick={() => {
+              setStatusFilter(key);
+              setPage(0);
+            }}
+          >
+            {label}
+          </Button>
+        ))}
+        <span className="ml-auto text-xs text-muted-foreground font-mono">
+          {filtered.length} channel{filtered.length === 1 ? "" : "s"} match
+        </span>
+      </div>
+
       {/* Stats row */}
-      <div className="grid grid-cols-4 gap-3 mb-6">
+      <div className="grid grid-cols-5 gap-3 mb-6">
         {[
-          { label: "Total Channels", value: channelList?.length ?? 2, icon: Tv2, color: "text-primary" },
+          { label: "Total Channels", value: totalChannels, icon: Tv2, color: "text-primary" },
           { label: "Streaming", value: activeCount, icon: Wifi, color: "text-[var(--status-active)]" },
-          { label: "Idle", value: (channelList?.length ?? 2) - activeCount - errorCount, icon: WifiOff, color: "text-muted-foreground" },
+          { label: "Paused", value: pausedCount, icon: Pause, color: "text-amber-600" },
+          { label: "Idle", value: idleCount, icon: WifiOff, color: "text-muted-foreground" },
           { label: "Errors", value: errorCount, icon: AlertCircle, color: "text-[var(--status-error)]" },
         ].map((stat) => (
           <div key={stat.label} className="bg-card border border-border rounded-lg px-4 py-3 flex items-center gap-3">
@@ -607,21 +944,66 @@ export default function ChannelsPage() {
       {/* Channel grid */}
       {isLoading ? (
         <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-          {Array.from({ length: 2 }).map((_, i) => (
+          {Array.from({ length: 8 }).map((_, i) => (
             <div key={i} className="h-52 rounded-xl bg-card border border-border animate-pulse" />
           ))}
         </div>
       ) : (
-        <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-          {(channelList ?? []).length === 0 && (
-            <div className="col-span-full py-12 text-center text-sm text-muted-foreground">
-              No channels yet — use <span className="text-foreground font-medium">New Channel</span> to add one.
+        <>
+          <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+            {filtered.length === 0 && (
+              <div className="col-span-full py-12 text-center text-sm text-muted-foreground">
+                {totalChannels === 0 ? (
+                  <>
+                    No channels yet — use <span className="text-foreground font-medium">New Channel</span> to add one.
+                  </>
+                ) : (
+                  <>No channel matches this search or filter.</>
+                )}
+              </div>
+            )}
+            {visible.map((channel) => (
+              <ChannelCard
+                key={channel.id}
+                channel={channel}
+                warnings={warningsByChannel.get(channel.id) ?? []}
+              />
+            ))}
+          </div>
+
+          {/* Pager — 1000 channels render one page at a time */}
+          {filtered.length > PAGE_SIZE && (
+            <div className="flex items-center justify-between mt-5">
+              <span className="text-xs text-muted-foreground font-mono">
+                {safePage * PAGE_SIZE + 1}–{Math.min(filtered.length, (safePage + 1) * PAGE_SIZE)} of{" "}
+                {filtered.length}
+              </span>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 w-7 p-0"
+                  disabled={safePage === 0}
+                  onClick={() => setPage(safePage - 1)}
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </Button>
+                <span className="text-xs font-mono text-muted-foreground">
+                  Page {safePage + 1} / {pageCount}
+                </span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 w-7 p-0"
+                  disabled={safePage >= pageCount - 1}
+                  onClick={() => setPage(safePage + 1)}
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </Button>
+              </div>
             </div>
           )}
-          {(channelList ?? []).map((channel) => (
-            <ChannelCard key={channel.id} channel={channel} />
-          ))}
-        </div>
+        </>
       )}
     </div>
   );

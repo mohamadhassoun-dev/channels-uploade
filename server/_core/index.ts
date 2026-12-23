@@ -133,4 +133,10 @@ async function startServer() {
   });
 }
 
+// Last line of defence: this server runs the broadcast, so one bad request must
+// not end the process and drop every stream.
+process.on("unhandledRejection", (reason) => {
+  console.error("[Process] Unhandled promise rejection:", reason);
+});
+
 startServer().catch(console.error);
