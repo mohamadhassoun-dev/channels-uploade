@@ -1,0 +1,27 @@
+[Unit]
+Description=Buffy terminal (ttyd + Freebuff CLI) for the Public NAS page
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/playout/channels-uploade
+Environment=HOME=/home/playout
+Environment=PATH=/home/playout/.nvm/versions/node/v26.13.1/bin:/usr/local/bin:/usr/bin:/bin
+Environment=TERM=xterm-256color
+Environment=COLORTERM=truecolor
+ExecStart=/home/playout/channels-uploade/.tools/ttyd/ttyd \
+  --interface 127.0.0.1 \
+  --port 7681 \
+  --base-path /public/buffy-terminal \
+  --writable \
+  --ping-interval 5 \
+  --terminal-type xterm-256color \
+  /home/playout/.nvm/versions/node/v26.13.1/bin/freebuff --cwd /home/playout/channels-uploade
+Restart=always
+RestartSec=2
+KillMode=control-group
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

@@ -42,6 +42,7 @@ export default function ChannelDetailPage() {
   const [newFilePath, setNewFilePath] = useState("");
   const [newDuration, setNewDuration] = useState(300);
   const [folderPath, setFolderPath] = useState(channel?.folderPath ?? "");
+  const [streamUrl, setStreamUrl] = useState(channel?.streamUrl ?? "");
   const [scanPath, setScanPath] = useState("");
   const [scanning, setScanning] = useState(false);
   // Video upload state (any container FFmpeg can decode)
@@ -54,6 +55,11 @@ export default function ChannelDetailPage() {
   const [bitrate, setBitrate] = useState(config?.bitrateMbps ?? 5);
   const [resolution, setResolution] = useState<"1080p" | "720p" | "SD">(config?.resolution ?? "1080p");
   const [protocol, setProtocol] = useState<"rtp" | "udp">(config?.protocol ?? "udp");
+
+  // Load the live source URL when the channel data first arrives
+  useEffect(() => {
+    if (channel) setStreamUrl(channel.streamUrl ?? "");
+  }, [channel?.id]);
 
   // Sync form state when config data loads from server
   useEffect(() => {
@@ -391,6 +397,33 @@ export default function ChannelDetailPage() {
         {/* Episodes tab */}
         <TabsContent value="episodes">
           <div className="space-y-4">
+            {/* Live stream URL */}
+            <div className="bg-card border border-border rounded-xl p-4">
+              <div className="flex items-center gap-2 mb-3">
+                <Wifi className="w-4 h-4 text-primary/70" />
+                <span className="text-sm font-medium">Live Stream Source</span>
+              </div>
+              <div className="flex gap-2">
+                <Input
+                  value={streamUrl}
+                  onChange={(e) => setStreamUrl(e.target.value)}
+                  placeholder="http://example.com/live/playlist.m3u8"
+                  className="font-mono text-xs bg-muted border-border"
+                />
+                <Button
+                  size="sm"
+                  className="shrink-0 bg-primary text-primary-foreground"
+                  disabled={updateChannelMut.isPending}
+                  onClick={() => updateChannelMut.mutate({ id: channelId, streamUrl: streamUrl.trim() || null })}>
+                  {updateChannelMut.isPending ? <Loader2 className="w-3 h-3 animate-spin" /> : null}
+                  Save
+                </Button>
+              </div>
+              <p className="text-[10px] text-muted-foreground mt-2">
+                HLS / HTTP live URL. When set, this channel streams the live source and ignores the episode playlist.
+              </p>
+            </div>
+
             {/* Folder path */}
             <div className="bg-card border border-border rounded-xl p-4">
               <div className="flex items-center gap-2 mb-3">

@@ -12,6 +12,11 @@ import LogsPage from "./pages/Logs";
 import OutputsPage from "./pages/Outputs";
 import SystemStatusPage from "./pages/SystemStatus";
 import UsagePage from "./pages/Usage";
+import DownloadsPage from "./pages/Downloads";
+import TaskManagerPage from "./pages/TaskManager";
+
+const DownloadsArPage = () => <DownloadsPage queue="ar" />;
+const DownloadsEnPage = () => <DownloadsPage queue="en" />;
 
 function Router() {
   return (
@@ -25,6 +30,10 @@ function Router() {
         <Route path="/logs" component={LogsPage} />
         <Route path="/system" component={SystemStatusPage} />
         <Route path="/usage" component={UsagePage} />
+        <Route path="/downloads" component={DownloadsArPage} />
+        <Route path="/downloads/ar" component={DownloadsArPage} />
+        <Route path="/downloads/en" component={DownloadsEnPage} />
+        <Route path="/task-manager" component={TaskManagerPage} />
         <Route component={NotFound} />
       </Switch>
     </PlayoutLayout>

@@ -11,3 +11,5 @@ media/
 # Local secrets and machine-specific tools
 data/
 .tools/
+.env
+.env.*

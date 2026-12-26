@@ -8,6 +8,11 @@ import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { registerOAuthRoutes } from "./oauth";
 import { registerStorageProxy } from "./storageProxy";
 import { registerUploadRoute } from "../uploadRoute";
+import { registerPublicFolderRoute } from "../publicFolderRoute";
+import { registerPublicApiRoute } from "../publicApiRoute";
+import { registerPublicMcpRoute } from "../publicMcpRoute";
+import { registerPublicWebDavRoute } from "../publicWebDavRoute";
+import { registerPublicTerminalProxy } from "../publicTerminalProxy";
 import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
@@ -99,13 +104,43 @@ async function startServer() {
 
   const app = express();
   const server = createServer(app);
-  // Configure body parser with larger size limit for file uploads
-  app.use(express.json({ limit: "50mb" }));
-  app.use(express.urlencoded({ limit: "50mb", extended: true }));
+  // Configure body parser with larger size limit for file uploads. Raw stream
+  // endpoints (WebDAV, public upload, API PUT) must keep their request stream
+  // untouched even when the client sends a JSON content type.
+  const jsonBody = express.json({ limit: "50mb" });
+  const formBody = express.urlencoded({ limit: "50mb", extended: true });
+  app.use((req, res, next) => {
+    const requestPath = req.path;
+    const isRawStream =
+      requestPath === "/public/dav" ||
+      requestPath.startsWith("/public/dav/") ||
+      requestPath === "/public/upload" ||
+      requestPath === "/public/buffy-terminal/upload" ||
+      requestPath === "/public/api/upload" ||
+      (requestPath === "/public/api/file" && req.method === "PUT");
+    if (isRawStream) {
+      next();
+      return;
+    }
+    jsonBody(req, res, (jsonError) => {
+      if (jsonError) {
+        next(jsonError);
+        return;
+      }
+      formBody(req, res, next);
+    });
+  });
   registerStorageProxy(app);
   registerOAuthRoutes(app);
   // Raw-body video upload endpoint (POST /api/upload)
   registerUploadRoute(app);
+  // Password-protected NAS Public folder browser (/public/) plus REST API,
+  // MCP endpoint, and WebDAV folder mount under the same auth.
+  registerPublicFolderRoute(app);
+  registerPublicApiRoute(app);
+  registerPublicMcpRoute(app);
+  registerPublicWebDavRoute(app);
+  registerPublicTerminalProxy(app, server);
   // tRPC API
   app.use(
     "/api/trpc",

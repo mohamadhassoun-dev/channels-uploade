@@ -37,6 +37,8 @@ import { runOutputTest } from "./outputTest";
 import { discoverModulators } from "./outputDiscovery";
 import { readSystemStats, getMetricHistory } from "./systemInfo";
 import { usageSummary } from "./usage";
+import { getDownloadQueueStatus } from "./downloadQueue";
+import { getTaskManagerStatus } from "./taskManager";
 
 /** Background playlist conversion jobs, one per channel. */
 type ConversionItemState = "pending" | "converting" | "done" | "already" | "failed" | "interrupted";
@@ -219,6 +221,7 @@ export const appRouter = router({
           name: z.string().trim().min(1, "Channel name is required").max(60),
           channelNumber: z.number().int().min(1).max(1000).optional(),
           folderPath: z.string().optional(),
+          streamUrl: z.string().trim().max(2048).optional(),
         })
       )
       .mutation(async ({ input }) => {
@@ -242,11 +245,17 @@ export const appRouter = router({
         // Create the channel's upload folder immediately when the NAS upload root
         // is available; otherwise keep the configured root null so uploads still
         // use the fallback per-channel path.
+        const streamUrl = input.streamUrl?.trim() || null;
+        if (streamUrl && !/^https?:\/\//i.test(streamUrl)) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Live stream URL must start with http:// or https://" });
+        }
+
         const uploadFolder = await ensureChannelUploadFolder(channelNumber);
         await db.insert(channels).values({
           name: input.name,
           channelNumber,
           folderPath: input.folderPath?.trim() || uploadFolder || null,
+          streamUrl,
           status: "idle",
         });
 
@@ -272,6 +281,7 @@ export const appRouter = router({
           id: z.number(),
           name: z.string().trim().min(1, "Channel name is required").max(60).optional(),
           folderPath: z.string().optional(),
+          streamUrl: z.string().trim().max(2048).nullable().optional(),
           loopEnabled: z.boolean().optional(),
         })
       )
@@ -279,6 +289,12 @@ export const appRouter = router({
         const db = getDb();
         if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
         const { id, ...data } = input;
+        if (data.streamUrl !== undefined) {
+          data.streamUrl = data.streamUrl?.trim() || null;
+          if (data.streamUrl && !/^https?:\/\//i.test(data.streamUrl)) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "Live stream URL must start with http:// or https://" });
+          }
+        }
         await db.update(channels).set(data).where(eq(channels.id, id));
         return { success: true };
       }),
@@ -899,26 +915,35 @@ export const appRouter = router({
           .where(eq(streamConfigs.channelId, input.channelId))
           .limit(1);
         if (!cfg) return "";
-        const allEps = await db
+        const [ch] = await db
           .select()
-          .from(episodes)
-          .where(eq(episodes.channelId, input.channelId))
-          .orderBy(asc(episodes.sortOrder))
+          .from(channels)
+          .where(eq(channels.id, input.channelId))
           .limit(1);
-        const ep = allEps[0];
-        if (!ep) {
-          console.log(`[FFmpeg] No episodes found for channel ${input.channelId}`);
-        } else {
-          console.log(`[FFmpeg] Using episode: ${ep.filePath}`);
-        }
-        // Strip Arabic text from filename, keep only the episode code (S##E##)
-        let filePath = ep?.filePath ?? "D:\\channels\\channel1\\S01E001.mp4";
-        if (ep?.filePath) {
-          // Extract S##E## pattern from filename
-          const match = ep.filePath.match(/S\d{2}E\d{3}/);
-          if (match) {
-            const dir = ep.filePath.substring(0, ep.filePath.lastIndexOf('\\') + 1);
-            filePath = dir + match[0] + '.mp4';
+        let filePath = ch?.streamUrl?.trim() ?? "";
+        const live = filePath.length > 0;
+        if (!live) {
+          const allEps = await db
+            .select()
+            .from(episodes)
+            .where(eq(episodes.channelId, input.channelId))
+            .orderBy(asc(episodes.sortOrder))
+            .limit(1);
+          const ep = allEps[0];
+          if (!ep) {
+            console.log(`[FFmpeg] No episodes found for channel ${input.channelId}`);
+          } else {
+            console.log(`[FFmpeg] Using episode: ${ep.filePath}`);
+          }
+          // Strip Arabic text from filename, keep only the episode code (S##E##)
+          filePath = ep?.filePath ?? "D:\\channels\\channel1\\S01E001.mp4";
+          if (ep?.filePath) {
+            // Extract S##E## pattern from filename
+            const match = ep.filePath.match(/S\d{2}E\d{3}/);
+            if (match) {
+              const dir = ep.filePath.substring(0, ep.filePath.lastIndexOf('\\') + 1);
+              filePath = dir + match[0] + '.mp4';
+            }
           }
         }
         // Fetch selected NIC source IP
@@ -931,7 +956,8 @@ export const appRouter = router({
           cfg.bitrateMbps,
           cfg.resolution,
           cfg.protocol,
-          sourceIp
+          sourceIp,
+          live
         );
         return cmd.replace(/-c:a aac/g, '-c:a libmp3lame');
       }),
@@ -1222,6 +1248,18 @@ export const appRouter = router({
   // ─── Data Usage ────────────────────────────────────────────────────────────
   usage: router({
     summary: publicProcedure.query(() => usageSummary()),
+  }),
+
+  // ─── Download Queue ────────────────────────────────────────────────────────
+  downloads: router({
+    status: publicProcedure
+      .input(z.object({ queue: z.enum(["ar", "en"]).default("ar") }).optional())
+      .query(({ input }) => getDownloadQueueStatus(input?.queue ?? "ar")),
+  }),
+
+  // ─── Task Manager ──────────────────────────────────────────────────────────
+  taskManager: router({
+    status: publicProcedure.query(() => getTaskManagerStatus()),
   }),
 
   // ─── Logs ────────────────────────────────────────────────────────────────────────────

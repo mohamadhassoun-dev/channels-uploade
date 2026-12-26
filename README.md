@@ -17,15 +17,16 @@ Everything is controlled from a browser dashboard: channels, playlists, uploads,
 7. [VLC monitoring and testing](#vlc-monitoring-and-testing)
 8. [Using the dashboard](#using-the-dashboard)
 9. [Media folders, uploads, and conversion](#media-folders-uploads-and-conversion)
-10. [Logo / watermark overlay](#logo--watermark-overlay)
-11. [Going live — complete checklist](#going-live--complete-checklist)
-12. [Auto-start, services, and recovery](#auto-start-services-and-recovery)
-13. [Database and files](#database-and-files)
-14. [Environment variables](#environment-variables)
-15. [Architecture and project layout](#architecture-and-project-layout)
-16. [Development and verification](#development-and-verification)
-17. [Troubleshooting](#troubleshooting)
-18. [Platform notes and limitations](#platform-notes-and-limitations)
+10. [Public NAS folder (browser share)](#public-nas-folder-browser-share)
+11. [Logo / watermark overlay](#logo--watermark-overlay)
+12. [Going live — complete checklist](#going-live--complete-checklist)
+13. [Auto-start, services, and recovery](#auto-start-services-and-recovery)
+14. [Database and files](#database-and-files)
+15. [Environment variables](#environment-variables)
+16. [Architecture and project layout](#architecture-and-project-layout)
+17. [Development and verification](#development-and-verification)
+18. [Troubleshooting](#troubleshooting)
+19. [Platform notes and limitations](#platform-notes-and-limitations)
 
 ---
 
@@ -754,6 +755,150 @@ touch /mnt/qnap/PlayoutUploads/.playout-upload-ready
 ```
 
 Windows: set `PLAYOUT_UPLOAD_DIR` in the service/task environment (e.g. `D:\PlayoutUploads`), or create `%USERPROFILE%\.playout-upload-dir` containing the folder path, and create the marker file `.playout-upload-ready` in that root folder.
+
+### Public NAS folder (browser share)
+
+The server can expose **one dedicated folder** on the NAS as a password-protected web page so you can open it from another device (phone, laptop, etc.) without exposing the dashboard or the channel folders.
+
+- **NAS folder:** `<upload root>/Public`. In the current QNAP mount (`/home/playout/PlayoutUploads`) this is `/home/playout/PlayoutUploads/Public`.
+- **URL (same LAN):** `http://192.168.8.73:3000/public/` (or `http://192.168.100.79:3000/public/` if your device is on the `192.168.100.x` network).
+- **Public URL (any Wi-Fi / mobile data):** `https://photographer-portions-marsh-naples.trycloudflare.com/public/` — served through a Cloudflare Quick Tunnel with HTTPS, so no router port forwarding is needed.
+- **Login:** username `admin`, password `admin@123` (HTTP Basic auth; the browser prompts on first visit).
+- **What you can do:** browse folders, open/play media files inline, download files, upload files (streamed directly to the NAS, including multi-GB files), create subfolders, and delete files or folders (folder deletion is recursive and asks for confirmation in the browser).
+- **Isolation:** only the `Public` folder is served; paths outside it, hidden files, and traversal (`..`) are rejected. The NAS readiness marker is still required, so an unmounted share returns **503** instead of writing to local disk.
+- **Configuration overrides:** `PLAYOUT_PUBLIC_DIR` (folder to serve), `PLAYOUT_PUBLIC_USER` (default `admin`), and `PLAYOUT_PUBLIC_PASSWORD` (default `admin@123`).
+- **Tunnel service:** `deploy/cloudflared-playout.service` runs `cloudflared tunnel --url http://127.0.0.1:3000` as the user service `cloudflared-playout`. The binary lives at `.tools/cloudflared/cloudflared` (downloaded separately, ignored by git). The free Quick Tunnel URL is random and **changes whenever the tunnel service restarts**; read the current one with:
+
+  ```bash
+  journalctl --user -u cloudflared-playout --no-pager | grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -1
+  ```
+
+  For a permanent custom URL, create a named Cloudflare Tunnel with your own domain/account, or use a VPN. Cloudflare's free plan may limit very large uploads (around 100 MB); browsing and downloads are not affected by that limit.
+
+### Public folder REST API
+
+The same Public folder is available as a JSON API under `/public/api`, using the same HTTP Basic auth (`admin` / `admin@123`). Replace `<base>` with the LAN or public URL (for example `https://photographer-portions-marsh-naples.trycloudflare.com/public`).
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET` | `/public/api/files?path=subfolder` | List a folder (empty/omitted `path` = root) |
+| `GET` | `/public/api/info?path=file.mp4` | File/folder metadata |
+| `GET` | `/public/api/file?path=file.mp4[&download=1]` | Download/open a file (supports HTTP Range) |
+| `POST` | `/public/api/upload?path=subfolder&filename=clip.mp4` | Raw stream upload; auto-renames if the name exists |
+| `PUT` | `/public/api/file?path=subfolder/file.mp4[&overwrite=0]` | Raw stream write to an exact path |
+| `POST` | `/public/api/folder?path=parent&name=NewFolder` | Create a subfolder (parent must exist) |
+| `POST` | `/public/api/move?from=a.txt&to=folder/b.txt[&overwrite=0]` | Move or rename |
+| `POST` | `/public/api/copy?from=a.txt&to=folder/b.txt[&overwrite=0]` | Copy a file or folder |
+| `DELETE` | `/public/api/item?path=folder-or-file` | Delete a file or folder recursively |
+
+```bash
+BASE="https://photographer-portions-marsh-naples.trycloudflare.com/public"
+AUTH="admin:admin@123"
+
+# List root
+curl -u "$AUTH" "$BASE/api/files"
+
+# Create folder, upload a file, download it, then delete it
+curl -u "$AUTH" -X POST "$BASE/api/folder?path=&name=clips"
+curl -u "$AUTH" -X PUT --data-binary @video.mp4 "$BASE/api/file?path=clips/video.mp4"
+curl -u "$AUTH" -OJ "$BASE/api/file?path=clips/video.mp4&download=1"
+curl -u "$AUTH" -X DELETE "$BASE/api/item?path=clips"
+```
+
+All endpoints require auth and only expose files inside `Public`; path traversal and hidden (dot-prefixed) paths are rejected.
+
+### Public folder MCP server
+
+The server exposes a **Streamable HTTP MCP endpoint** at:
+
+- **URL:** `https://photographer-portions-marsh-naples.trycloudflare.com/public/mcp` (or `http://192.168.8.73:3000/public/mcp` on LAN)
+- **Auth header:** `Authorization: Basic YWRtaW46YWRtaW5AMTIz` (base64 of `admin:admin@123`; regenerate if you change the password)
+- **Transport:** stateless Streamable HTTP, JSON responses, `POST` only.
+
+Use it as a remote/HTTP MCP server in your client (the exact config key names vary by client; point it at the URL and add the Authorization header). Example generic config:
+
+```json
+{
+  "mcpServers": {
+    "playout-public-nas": {
+      "type": "http",
+      "url": "https://photographer-portions-marsh-naples.trycloudflare.com/public/mcp",
+      "headers": {
+        "Authorization": "Basic YWRtaW46YWRtaW5AMTIz"
+      }
+    }
+  }
+}
+```
+
+Available tools: `list_directory`, `get_item_info`, `read_file`, `write_file`, `create_folder`, `delete_item`, `move_item`, and `copy_item`. `read_file` returns UTF-8 text or base64 for small files (default 1 MB limit, configurable up to 20 MB); use the REST API or WebDAV for large media uploads/downloads. Tool results include relative `publicUrl` and `apiUrl` links.
+
+Test the handshake with curl:
+
+```bash
+curl -u "admin:admin@123" -X POST \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
+  https://photographer-portions-marsh-naples.trycloudflare.com/public/mcp
+```
+
+### Mount as a folder with WebDAV
+
+The Public folder is also served over **WebDAV** so laptops and phones can mount it as a network folder:
+
+- **Public URL:** `https://photographer-portions-marsh-naples.trycloudflare.com/public/dav/`
+- **LAN URL:** `http://192.168.8.73:3000/public/dav/` (or `http://192.168.100.79:3000/public/dav/`)
+- **Username / password:** `admin` / `admin@123`
+- **Supported operations:** list (`PROPFIND`), download/stream (`GET`/`HEAD`), upload/overwrite (`PUT`), create folder (`MKCOL`), move/rename (`MOVE`), copy (`COPY`), delete (`DELETE`), and basic `LOCK`/`UNLOCK` for clients such as Windows WebDAV.
+
+**Windows:** open File Explorer → **This PC** → **Map network drive** and enter `https://photographer-portions-marsh-naples.trycloudflare.com/public/dav/`, or run:
+
+```powershell
+net use Z: https://photographer-portions-marsh-naples.trycloudflare.com/public/dav/ /user:admin admin@123 /persistent:yes
+```
+
+Windows may require the **WebClient** service to be running. Its default 50 MB WebDAV upload limit can be raised in the registry at `HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters\FileSizeLimitInBytes` (set to `0xffffffff`).
+
+**macOS:** in Finder use **Go → Connect to Server** (`Cmd+K`) with `https://photographer-portions-marsh-naples.trycloudflare.com/public/dav/`, or use a WebDAV client such as Cyberduck/Mountain Duck.
+
+**Linux:** in GNOME Files use **Connect to Server** with `davs://photographer-portions-marsh-naples.trycloudflare.com/public/dav/` (KDE: `webdavs://...`), or mount with `davfs2`:
+
+```bash
+sudo mount -t davfs https://photographer-portions-marsh-naples.trycloudflare.com/public/dav/ /mnt/playout-public
+```
+
+**Android / iPhone:** stock Files apps may not support WebDAV; use a WebDAV-capable file manager such as **Cx File Explorer**, **Solid Explorer**, **Owlfiles**, **Documents by Readdle**, or **FE File Explorer**, add a WebDAV connection, and enter the URL and credentials above.
+
+**Caveats:** WebDAV uses the same password and exposes write/delete operations, so change the default password before relying on it publicly. Cloudflare's free tunnel limits request uploads to roughly 100 MB (large downloads/browsing are unaffected); the LAN URL avoids Cloudflare limits. Windows WebDAV has its own 50 MB default upload limit unless raised as noted. Hidden (dot-prefixed) files/folders are intentionally not exposed.
+
+### Chat with Buffy (browser terminal)
+
+The Public page now has a **Chat with Buffy** button (top toolbar and floating bottom-right) that opens a browser terminal at:
+
+- **Public URL:** `https://photographer-portions-marsh-naples.trycloudflare.com/public/buffy-terminal/`
+- **LAN URL:** `http://192.168.8.73:3000/public/buffy-terminal/`
+- **Auth:** the same Public page HTTP Basic login (`admin` / `admin@123` by default).
+
+This is **not an external AI API**. It runs the installed **Freebuff CLI** directly on the server in a `ttyd` terminal, using the server's existing Freebuff login and model. You type to Buffy in your browser instead of using a terminal on the desktop.
+
+- **Pasting images and files:** paste a screenshot/image directly into the terminal, drag and drop files, or click **Attach image / file** in the top-right corner. The file is uploaded to `references/chat-uploads/` on the server and its path is inserted into the Freebuff prompt; add your text and press Enter. Freebuff can then read the image/file and your text in the same chat. Limit: 25 MB per file. Normal text paste works as usual.
+
+- The terminal service is `ttyd-buffy.service` (user systemd service). It listens only on `127.0.0.1:7681`; the Express server authenticates `/public/buffy-terminal/` and proxies the page, assets, and WebSocket through the same Cloudflare tunnel.
+- ttyd binary: `.tools/ttyd/ttyd` (ignored by git).
+- Install/restart:
+
+  ```bash
+  cp deploy/ttyd-buffy.service ~/.config/systemd/user/ttyd-buffy.service
+  systemctl --user daemon-reload
+  systemctl --user enable --now ttyd-buffy
+  systemctl --user restart ttyd-buffy playout
+  ```
+
+- Check logs: `journalctl --user -u ttyd-buffy -f`.
+
+**Session note:** Multiple browser clients can connect to ttyd, but each connection starts its own Freebuff CLI instance. If a second session reports `Freebuff session over`, close the desktop Freebuff terminal and reconnect the website terminal.
+
+**Security note:** this terminal runs Freebuff with access to the project and server commands, so it is only as safe as the Public page password. Change the default `admin@123` password (`PLAYOUT_PUBLIC_PASSWORD` in `.env`) and do not share the login with untrusted users.
 
 ---
 

@@ -2,9 +2,9 @@
 import "dotenv/config";
 import express2 from "express";
 import { createServer } from "http";
-import fs8 from "fs";
-import net from "net";
-import path10 from "path";
+import fs10 from "fs";
+import net3 from "net";
+import path15 from "path";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 
 // shared/const.ts
@@ -44,6 +44,8 @@ var channels = sqliteTable("channels", {
   // 1-2 (DEXIN SPTS inputs)
   name: text("name").notNull(),
   folderPath: text("folderPath"),
+  /** Optional live HLS/stream URL; when set, playback ignores local episodes. */
+  streamUrl: text("streamUrl"),
   loopEnabled: integer("loopEnabled", { mode: "boolean" }).default(true).notNull(),
   status: text("status", { enum: ["idle", "active", "error", "starting", "stopping"] }).default("idle").notNull(),
   currentEpisodeIndex: integer("currentEpisodeIndex").default(0).notNull(),
@@ -803,7 +805,7 @@ function uniqueFilePath(dir, filename) {
 function runFfmpeg(args, onProgress) {
   const ffmpegPath = resolveFfmpegBinary("ffmpeg");
   if (!ffmpegPath) return Promise.reject(new Error(ffmpegMissingMessage("ffmpeg")));
-  return new Promise((resolve2, reject) => {
+  return new Promise((resolve4, reject) => {
     const trackProgress = Boolean(onProgress);
     const proc = spawn(
       ffmpegPath,
@@ -830,7 +832,7 @@ function runFfmpeg(args, onProgress) {
     proc.on("error", (error) => reject(new Error(`FFmpeg failed to start: ${error.message}`)));
     proc.on("close", (code) => {
       if (code === 0) {
-        resolve2();
+        resolve4();
         return;
       }
       const detail = stderr.trim().split("\n").filter(Boolean).slice(-2).join(" | ");
@@ -1286,8 +1288,97 @@ async function usageSummary(now = /* @__PURE__ */ new Date()) {
   return summarizeUsage(rows, channels2, now);
 }
 
+// server/liveHttpProxy.ts
+import http from "http";
+import net from "net";
+var proxyUrlPromise = null;
+function ensureLiveHttpProxy() {
+  if (!proxyUrlPromise) {
+    proxyUrlPromise = startProxy().catch((error) => {
+      proxyUrlPromise = null;
+      throw error;
+    });
+  }
+  return proxyUrlPromise;
+}
+function startProxy() {
+  return new Promise((resolve4, reject) => {
+    const server = http.createServer((req, res) => {
+      let target;
+      try {
+        target = new URL(req.url ?? "");
+      } catch {
+        res.writeHead(400, { "Content-Type": "text/plain" });
+        res.end("Bad proxy request");
+        return;
+      }
+      if (target.protocol !== "http:") {
+        res.writeHead(400, { "Content-Type": "text/plain" });
+        res.end("Only HTTP is supported by the plain proxy path");
+        return;
+      }
+      const upstream = http.request(
+        {
+          hostname: target.hostname,
+          port: target.port || 80,
+          path: `${target.pathname}${target.search}`,
+          method: req.method,
+          headers: { ...req.headers, host: target.host }
+        },
+        (up) => {
+          res.writeHead(up.statusCode ?? 502, up.headers);
+          up.pipe(res);
+        }
+      );
+      upstream.on("error", (error) => {
+        if (!res.headersSent) {
+          res.writeHead(502, { "Content-Type": "text/plain" });
+        }
+        res.end(`Proxy upstream error: ${error.message}`);
+      });
+      req.on("aborted", () => upstream.destroy());
+      req.pipe(upstream);
+    });
+    server.on("connect", (req, clientSocket, head) => {
+      const [host, portText] = (req.url ?? "").split(":");
+      const port = Number(portText || 443);
+      if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+        clientSocket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+        return;
+      }
+      const upstream = net.connect(port, host, () => {
+        clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head.length > 0) upstream.write(head);
+        upstream.pipe(clientSocket);
+        clientSocket.pipe(upstream);
+      });
+      upstream.on("error", () => {
+        clientSocket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+      });
+      clientSocket.on("error", () => upstream.destroy());
+    });
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (typeof address === "object" && address) {
+        resolve4(`http://127.0.0.1:${address.port}`);
+      } else {
+        reject(new Error("Could not determine live proxy port"));
+      }
+    });
+  });
+}
+
 // server/streamEngine.ts
 import { eq as eq4, asc as asc2 } from "drizzle-orm";
+function needsLiveProxy(url) {
+  try {
+    const hostname2 = new URL(url).hostname;
+    return !/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname2) && !hostname2.includes(":");
+  } catch {
+    return false;
+  }
+}
 function isLocalIpv4(address) {
   for (const addrs of Object.values(os.networkInterfaces())) {
     if (addrs?.some((addr) => addr.family === "IPv4" && addr.address === address)) return true;
@@ -1337,6 +1428,46 @@ function resolveChannelLogoPath() {
   }
   return null;
 }
+function movieDisplayName(filename) {
+  const withoutExt = filename.replace(/\.[^.]+$/, "");
+  return withoutExt.replace(/^\d+\s*-\s*/, "").trim() || withoutExt;
+}
+function escapeAssText(text2) {
+  return text2.replace(/\\/g, "\\\\").replace(/\{/g, "\\{").replace(/\}/g, "\\}").replace(/[\r\n]+/g, " ");
+}
+function isMovieChannelEpisodeList(eps) {
+  return eps.some((ep) => {
+    const folder = path4.basename(path4.dirname(ep.filePath));
+    return folder === "channel-4" || folder === "channel-5";
+  });
+}
+function writeMovieTitleAss(channelId, filename) {
+  try {
+    const assPath = path4.join(os.tmpdir(), `playout_title_ch${channelId}.ass`);
+    const text2 = escapeAssText(movieDisplayName(filename));
+    const ass = [
+      "[Script Info]",
+      "ScriptType: v4.00+",
+      "PlayResX: 1920",
+      "PlayResY: 1080",
+      "WrapStyle: 2",
+      "ScaledBorderAndShadow: yes",
+      "",
+      "[V4+ Styles]",
+      "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+      "Style: Movie,DejaVu Sans,52,&H00FFFFFF,&H000000FF,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,1,67,60,56,1",
+      "",
+      "[Events]",
+      "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+      `Dialogue: 0,0:00:00.00,9:59:59.00,Movie,,0,0,0,,${text2}`,
+      ""
+    ].join("\n");
+    fs3.writeFileSync(assPath, ass, "utf8");
+    return assPath;
+  } catch {
+    return null;
+  }
+}
 var StreamEngine = class extends EventEmitter {
   states = /* @__PURE__ */ new Map();
   processes = /* @__PURE__ */ new Map();
@@ -1351,6 +1482,10 @@ var StreamEngine = class extends EventEmitter {
   refreshing = /* @__PURE__ */ new Set();
   /** Last cumulative FFmpeg size= per channel, for usage deltas. */
   lastSizes = /* @__PURE__ */ new Map();
+  /** Channels playing movie episodes with per-episode poster overlays. */
+  movieLogoRuns = /* @__PURE__ */ new Set();
+  /** Episode index currently spawned for a movie poster channel. */
+  movieLogoIndex = /* @__PURE__ */ new Map();
   usageTimer = null;
   initialized = false;
   async init() {
@@ -1405,7 +1540,7 @@ var StreamEngine = class extends EventEmitter {
         ).catch(() => {
         });
       }
-      await new Promise((resolve2) => setTimeout(resolve2, 400));
+      await new Promise((resolve4) => setTimeout(resolve4, 400));
     }
   }
   /** Kill FFmpeg children left behind by a previous server process. */
@@ -1460,22 +1595,30 @@ var StreamEngine = class extends EventEmitter {
     if (!db) return { success: false, message: "Database not available" };
     const [ch] = await db.select().from(channels).where(eq4(channels.id, channelId)).limit(1);
     if (!ch) return { success: false, message: "Channel not found" };
-    const eps = await db.select().from(episodes).where(eq4(episodes.channelId, channelId)).orderBy(asc2(episodes.sortOrder));
-    if (eps.length === 0) {
-      return { success: false, message: "No episodes configured for this channel" };
-    }
-    const validEps = eps.filter((ep) => {
-      try {
-        return fs3.existsSync(ep.filePath);
-      } catch {
-        return false;
+    const liveUrl = ch.streamUrl?.trim() || "";
+    let validEps = [];
+    if (liveUrl) {
+      if (!/^https?:\/\//i.test(liveUrl)) {
+        return { success: false, message: "Live stream URL must start with http:// or https://" };
       }
-    });
-    if (validEps.length === 0) {
-      return {
-        success: false,
-        message: "No valid episode files found. Check that file paths exist on this server."
-      };
+    } else {
+      const eps = await db.select().from(episodes).where(eq4(episodes.channelId, channelId)).orderBy(asc2(episodes.sortOrder));
+      if (eps.length === 0) {
+        return { success: false, message: "No episodes configured for this channel" };
+      }
+      validEps = eps.filter((ep) => {
+        try {
+          return fs3.existsSync(ep.filePath);
+        } catch {
+          return false;
+        }
+      });
+      if (validEps.length === 0) {
+        return {
+          success: false,
+          message: "No valid episode files found. Check that file paths exist on this server."
+        };
+      }
     }
     const [config] = await db.select().from(streamConfigs).where(eq4(streamConfigs.channelId, channelId)).limit(1);
     if (!config) return { success: false, message: "Stream config not found" };
@@ -1491,17 +1634,17 @@ var StreamEngine = class extends EventEmitter {
       return { success: false, message };
     }
     const loop = ch.loopEnabled !== false;
-    const playlistSeconds = validEps.reduce((sum, ep) => sum + ep.durationSeconds, 0);
+    const playlistSeconds = liveUrl ? 0 : validEps.reduce((sum, ep) => sum + ep.durationSeconds, 0);
     let startOffset = 0;
     let startIndex = 0;
-    const customStart = options.startIndex !== void 0;
-    if (customStart) {
+    const customStart = !liveUrl && options.startIndex !== void 0;
+    if (!liveUrl && customStart) {
       startIndex = Math.min(
         Math.max(0, Math.floor(options.startIndex)),
         validEps.length - 1
       );
       startOffset = validEps.slice(0, startIndex).reduce((sum, ep) => sum + ep.durationSeconds, 0);
-    } else if (options.resume && ch.elapsedSeconds > 0) {
+    } else if (!liveUrl && options.resume && ch.elapsedSeconds > 0) {
       startOffset = playlistSeconds > 0 ? ch.elapsedSeconds % playlistSeconds : ch.elapsedSeconds;
       startIndex = startOffset > 0 ? resolveEpisodeIndex(validEps, startOffset) : 0;
     }
@@ -1575,11 +1718,12 @@ var StreamEngine = class extends EventEmitter {
     }
     await this.stopChannel(channelId, false);
     this.restartAttempts.set(channelId, 0);
+    const nowPlaying = liveUrl ? "Live stream" : validEps[startIndex]?.filename ?? "";
     const state = {
       channelId,
       status: "starting",
       currentEpisodeIndex: startIndex,
-      currentEpisodeName: validEps[startIndex]?.filename ?? "",
+      currentEpisodeName: nowPlaying,
       elapsedSeconds: startOffset,
       totalSeconds: playlistSeconds,
       startedAt: /* @__PURE__ */ new Date(),
@@ -1591,25 +1735,192 @@ var StreamEngine = class extends EventEmitter {
     await db.update(channels).set({
       status: "starting",
       currentEpisodeIndex: startIndex,
-      currentEpisodeName: validEps[startIndex]?.filename ?? "",
+      currentEpisodeName: nowPlaying,
       elapsedSeconds: startOffset
     }).where(eq4(channels.id, channelId));
     await this.addLog(
       channelId,
       "info",
-      customStart ? `Starting channel "${ch.name}" at episode ${startIndex + 1}/${validEps.length}: "${validEps[startIndex]?.filename ?? ""}" \u2192 udp://${config.outputIp}:${config.outputPort}` : startOffset > 0 ? `Resuming channel "${ch.name}" at ${formatClock(startOffset)} \u2014 episode ${startIndex + 1}/${validEps.length} \u2192 udp://${config.outputIp}:${config.outputPort}` : `Starting channel "${ch.name}" with ${validEps.length} episodes \u2192 udp://${config.outputIp}:${config.outputPort}`
+      liveUrl ? `Starting live channel "${ch.name}" from ${liveUrl} \u2192 udp://${config.outputIp}:${config.outputPort}` : customStart ? `Starting channel "${ch.name}" at episode ${startIndex + 1}/${validEps.length}: "${validEps[startIndex]?.filename ?? ""}" \u2192 udp://${config.outputIp}:${config.outputPort}` : startOffset > 0 ? `Resuming channel "${ch.name}" at ${formatClock(startOffset)} \u2014 episode ${startIndex + 1}/${validEps.length} \u2192 udp://${config.outputIp}:${config.outputPort}` : `Starting channel "${ch.name}" with ${validEps.length} episodes \u2192 udp://${config.outputIp}:${config.outputPort}`
     );
-    this.spawnConcatProcess(
-      channelId,
-      config,
-      validEps,
-      sourceIp,
-      loop,
-      startOffset,
-      customStart ? startIndex : void 0
-    );
+    if (liveUrl) {
+      await this.spawnLiveProcess(channelId, config, liveUrl, sourceIp);
+    } else {
+      this.spawnConcatProcess(
+        channelId,
+        config,
+        validEps,
+        sourceIp,
+        loop,
+        startOffset,
+        customStart ? startIndex : void 0
+      );
+    }
     this.emit("stateChange", channelId, state);
     return { success: true, message: "Channel starting..." };
+  }
+  // ─── Spawn live stream input (HLS / HTTP) ────────────────────────────────
+  async spawnLiveProcess(channelId, config, liveUrl, sourceIp) {
+    const ffmpegPath = resolveFfmpegBinary("ffmpeg");
+    if (!ffmpegPath) {
+      const message = ffmpegMissingMessage("ffmpeg");
+      this.addLog(channelId, "error", message);
+      await this.setChannelError(channelId, message);
+      return;
+    }
+    let httpProxy;
+    if (needsLiveProxy(liveUrl)) {
+      try {
+        httpProxy = await ensureLiveHttpProxy();
+      } catch (error) {
+        this.addLog(
+          channelId,
+          "warn",
+          `Live proxy unavailable (${error.message}) \u2014 trying direct connection`
+        );
+      }
+    }
+    const preState = this.states.get(channelId);
+    if (!preState || preState.status === "idle" || preState.status === "stopping") return;
+    const cmd = this.buildFfmpegArgs(
+      liveUrl,
+      config.outputIp,
+      config.outputPort,
+      config.bitrateMbps,
+      config.resolution,
+      config.protocol,
+      sourceIp,
+      false,
+      true,
+      config.secondaryIp && config.secondaryPort ? { ip: config.secondaryIp, port: config.secondaryPort } : null,
+      true,
+      httpProxy
+    );
+    this.addLog(channelId, "debug", `FFmpeg: ${ffmpegPath} ${cmd.join(" ")}`);
+    let proc;
+    try {
+      proc = spawn2(ffmpegPath, cmd, {
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: false
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.addLog(
+        channelId,
+        "error",
+        `Failed to spawn FFmpeg (${ffmpegPath}): ${msg}. ${ffmpegMissingMessage("ffmpeg")}`
+      );
+      await this.setChannelError(channelId, `FFmpeg not found: ${msg}`);
+      return;
+    }
+    this.processes.set(channelId, proc);
+    const state = this.states.get(channelId);
+    if (state) {
+      state.status = "active";
+      state.currentEpisodeIndex = 0;
+      state.currentEpisodeName = "Live stream";
+      state.elapsedSeconds = 0;
+      state.totalSeconds = 0;
+      state.pid = proc.pid;
+      state.startedAt = /* @__PURE__ */ new Date();
+      this.states.set(channelId, { ...state });
+    }
+    const db = getDb();
+    if (db) {
+      db.update(channels).set({
+        status: "active",
+        currentEpisodeIndex: 0,
+        currentEpisodeName: "Live stream",
+        elapsedSeconds: 0,
+        totalSeconds: 0
+      }).where(eq4(channels.id, channelId)).catch(() => {
+      });
+    }
+    const resetTimer = setTimeout(() => {
+      if (this.processes.get(channelId) === proc) this.restartAttempts.set(channelId, 0);
+    }, 3e4);
+    resetTimer.unref?.();
+    this.addLog(
+      channelId,
+      "info",
+      `Streaming live source ${liveUrl} \u2192 udp://${config.outputIp}:${config.outputPort}`
+    );
+    proc.stderr?.on("data", (data) => {
+      const line = data.toString().trim();
+      const speedMatch = line.match(/speed=\s*([\d.]+)x/);
+      if (speedMatch) {
+        const parsed = Number(speedMatch[1]);
+        const current = this.states.get(channelId);
+        if (current && Number.isFinite(parsed) && parsed > 0) {
+          current.speed = parsed;
+          this.states.set(channelId, current);
+        }
+      }
+      const sizeMatch = line.match(/size=\s*(\d+)\s*(?:KiB|kB)/i);
+      if (sizeMatch) {
+        const total = Number(sizeMatch[1]) * 1024;
+        const previous = this.lastSizes.get(channelId);
+        this.lastSizes.set(channelId, total);
+        const current = this.states.get(channelId);
+        if (current) {
+          current.outputBytes = total;
+          this.states.set(channelId, current);
+        }
+        if (previous !== void 0 && total > previous) {
+          queueUsageBytes(channelId, total - previous);
+        }
+      }
+      if (line.includes("Error") || line.includes("error") || line.includes("frame=") || line.includes("fps=") || line.includes("bitrate=")) {
+        this.addLog(channelId, line.toLowerCase().includes("error") ? "error" : "debug", line);
+      }
+    });
+    proc.stdout?.on("data", (data) => {
+      this.addLog(channelId, "debug", data.toString().trim());
+    });
+    this.startProgressTimer(channelId, []);
+    proc.on("exit", (code, signal) => {
+      const currentState = this.states.get(channelId);
+      if (!currentState || currentState.status === "idle" || currentState.status === "stopping") {
+        return;
+      }
+      const timer = this.timers.get(channelId);
+      if (timer) {
+        clearInterval(timer);
+        this.timers.delete(channelId);
+      }
+      if (signal === "SIGKILL" || signal === "SIGTERM") {
+        return;
+      }
+      if (this.isFatalExit(code, signal)) {
+        const errMsg = `Live FFmpeg exited fatally (code=${code}, signal=${signal}). Check the live URL and FFmpeg installation.`;
+        this.addLog(channelId, "error", errMsg);
+        void this.setChannelError(channelId, errMsg);
+        return;
+      }
+      const attempts = (this.restartAttempts.get(channelId) ?? 0) + 1;
+      this.restartAttempts.set(channelId, attempts);
+      if (attempts > MAX_RESTART_ATTEMPTS) {
+        const errMsg = `Live FFmpeg exited ${attempts} times (code=${code}). Giving up \u2014 check the live source URL.`;
+        this.addLog(channelId, "error", errMsg);
+        void this.setChannelError(channelId, errMsg);
+        return;
+      }
+      this.addLog(
+        channelId,
+        "warn",
+        `Live source ended (code=${code}) \u2014 reconnecting (attempt ${attempts}/${MAX_RESTART_ATTEMPTS})`
+      );
+      setTimeout(() => {
+        const latestState = this.states.get(channelId);
+        if (latestState && (latestState.status === "active" || latestState.status === "starting")) {
+          void this.spawnLiveProcess(channelId, config, liveUrl, sourceIp);
+        }
+      }, 3e3);
+    });
+    proc.on("error", (err) => {
+      this.addLog(channelId, "error", `FFmpeg process error: ${err.message}`);
+      void this.setChannelError(channelId, err.message);
+    });
   }
   // ─── Write concat playlist and spawn FFmpeg ───────────────────────────────
   spawnConcatProcess(channelId, config, eps, sourceIp, loop, seekSeconds = 0, forcedStartIndex) {
@@ -1623,10 +1934,19 @@ var StreamEngine = class extends EventEmitter {
     const startIndex = forcedStartIndex !== void 0 ? Math.min(Math.max(0, Math.floor(forcedStartIndex)), eps.length - 1) : seekSeconds > 0 ? resolveEpisodeIndex(eps, seekSeconds) : 0;
     const offsetBeforeStart = eps.slice(0, startIndex).reduce((sum, ep) => sum + ep.durationSeconds, 0);
     const inpoint = seekSeconds > 0 ? Math.max(0, seekSeconds - offsetBeforeStart) : 0;
-    const runEps = startIndex > 0 ? eps.slice(startIndex) : eps;
-    const partialRun = (seekSeconds > 0 || startIndex > 0) && loop;
+    const moviePosterMode = isMovieChannelEpisodeList(eps);
+    if (moviePosterMode) {
+      this.movieLogoRuns.add(channelId);
+      this.movieLogoIndex.set(channelId, startIndex);
+      this.resumeRuns.delete(channelId);
+    } else {
+      this.movieLogoRuns.delete(channelId);
+      this.movieLogoIndex.delete(channelId);
+    }
+    const runEps = moviePosterMode ? [eps[startIndex]] : startIndex > 0 ? eps.slice(startIndex) : eps;
+    const partialRun = !moviePosterMode && (seekSeconds > 0 || startIndex > 0) && loop;
     if (partialRun) this.resumeRuns.add(channelId);
-    else this.resumeRuns.delete(channelId);
+    else if (!moviePosterMode) this.resumeRuns.delete(channelId);
     const playlistPath = path4.join(os.tmpdir(), `playout_ch${channelId}.txt`);
     try {
       const lines = runEps.map((ep, i) => {
@@ -1642,6 +1962,7 @@ inpoint ${inpoint.toFixed(3)}` : file;
       this.setChannelError(channelId, `Playlist write failed: ${msg}`);
       return;
     }
+    const episodeTitlePath = moviePosterMode ? writeMovieTitleAss(channelId, eps[startIndex]?.filename ?? "") : null;
     const cmd = this.buildFfmpegArgs(
       playlistPath,
       config.outputIp,
@@ -1652,8 +1973,11 @@ inpoint ${inpoint.toFixed(3)}` : file;
       sourceIp,
       true,
       // useConcat
-      partialRun ? false : loop,
-      config.secondaryIp && config.secondaryPort ? { ip: config.secondaryIp, port: config.secondaryPort } : null
+      moviePosterMode ? false : partialRun ? false : loop,
+      config.secondaryIp && config.secondaryPort ? { ip: config.secondaryIp, port: config.secondaryPort } : null,
+      false,
+      void 0,
+      episodeTitlePath
     );
     this.addLog(channelId, "debug", `FFmpeg: ${ffmpegPath} ${cmd.join(" ")}`);
     let proc;
@@ -1744,6 +2068,34 @@ inpoint ${inpoint.toFixed(3)}` : file;
         this.timers.delete(channelId);
       }
       if (signal === "SIGKILL" || signal === "SIGTERM") {
+        return;
+      }
+      if (code === 0 && this.movieLogoRuns.has(channelId)) {
+        if (!loop) {
+          this.movieLogoRuns.delete(channelId);
+          this.movieLogoIndex.delete(channelId);
+          this.addLog(channelId, "info", "Movie finished \u2014 looping disabled, channel stopped");
+          void this.stopChannel(channelId);
+          return;
+        }
+        const currentEps = this.episodeLists.get(channelId) ?? eps;
+        if (currentEps.length === 0) return;
+        const lastIndex = Math.min(
+          Math.max(0, this.movieLogoIndex.get(channelId) ?? currentState.currentEpisodeIndex),
+          currentEps.length - 1
+        );
+        const nextIndex = (lastIndex + 1) % currentEps.length;
+        const nextOffset = currentEps.slice(0, nextIndex).reduce((sum, ep) => sum + ep.durationSeconds, 0);
+        this.restartAttempts.set(channelId, 0);
+        this.spawnConcatProcess(
+          channelId,
+          config,
+          currentEps,
+          sourceIp,
+          loop,
+          nextOffset,
+          nextIndex
+        );
         return;
       }
       if (code === 0 && this.resumeRuns.has(channelId)) {
@@ -1848,6 +2200,8 @@ inpoint ${inpoint.toFixed(3)}` : file;
     }
     this.restartAttempts.delete(channelId);
     this.lastSizes.delete(channelId);
+    this.movieLogoRuns.delete(channelId);
+    this.movieLogoIndex.delete(channelId);
     await flushUsage();
     const previous = this.states.get(channelId);
     const savedElapsed = previous?.elapsedSeconds ?? 0;
@@ -1961,7 +2315,7 @@ inpoint ${inpoint.toFixed(3)}` : file;
     this.refreshing.add(channelId);
     try {
       await this.stopChannel(channelId);
-      await new Promise((resolve2) => setTimeout(resolve2, 300));
+      await new Promise((resolve4) => setTimeout(resolve4, 300));
       const result = await this.startChannel(channelId, { resume: true });
       if (result.success) {
         await this.addLog(channelId, "info", "Playlist refreshed with latest episodes");
@@ -2098,7 +2452,7 @@ inpoint ${inpoint.toFixed(3)}` : file;
    * When useConcat=false (for single-file preview/testing):
    *   Uses -re -i <filePath> for a single file.
    */
-  buildFfmpegArgs(filePath, outputIp, outputPort, bitrateMbps, resolution, protocol, sourceIp, useConcat = false, loop = true, secondary) {
+  buildFfmpegArgs(filePath, outputIp, outputPort, bitrateMbps, resolution, protocol, sourceIp, useConcat = false, loop = true, secondary, live = false, httpProxy, titleAssPath) {
     const resMap = {
       "1080p": "1920x1080",
       "720p": "1280x720",
@@ -2109,7 +2463,11 @@ inpoint ${inpoint.toFixed(3)}` : file;
     const h264Level = resolution === "1080p" ? "4.0" : resolution === "720p" ? "3.1" : "3.0";
     const url = `udp://${outputIp}:${outputPort}`;
     const args = [];
-    if (useConcat) {
+    if (live) {
+      args.push("-rw_timeout", "15000000");
+      if (httpProxy) args.push("-http_proxy", httpProxy);
+      args.push("-i", filePath);
+    } else if (useConcat) {
       args.push("-re");
       args.push("-f", "concat", "-safe", "0");
       if (loop) {
@@ -2120,20 +2478,37 @@ inpoint ${inpoint.toFixed(3)}` : file;
       args.push("-re", "-i", filePath);
     }
     const logoPath = resolveChannelLogoPath();
-    if (logoPath) {
-      args.push("-i", logoPath);
+    let titleOverlayPath = null;
+    if (titleAssPath) {
+      try {
+        if (fs3.existsSync(titleAssPath)) titleOverlayPath = titleAssPath;
+      } catch {
+      }
+    }
+    if (logoPath || titleOverlayPath) {
       const [outWidth, outHeight] = size.split("x").map(Number);
-      const logoWidth = Math.max(48, Math.round(outWidth * 0.11));
       const margin = Math.max(8, Math.round(outWidth * 0.015));
       const logoX = margin + Math.round(outWidth * 0.02);
-      args.push(
-        "-filter_complex",
-        `[0:v]scale=${outWidth}:${outHeight}[vbase];[1:v]scale=${logoWidth}:-1,format=rgba[logo];[vbase][logo]overlay=${logoX}:${margin}:eof_action=repeat:repeatlast=1[vout]`,
-        "-map",
-        "[vout]",
-        "-map",
-        "0:a:0?"
-      );
+      const filters = [`[0:v]scale=${outWidth}:${outHeight}[vbase]`];
+      let current = "vbase";
+      if (logoPath) {
+        args.push("-i", logoPath);
+        const logoWidth = Math.max(48, Math.round(outWidth * 0.11));
+        filters.push(`[1:v]scale=${logoWidth}:-1,format=rgba[logo]`);
+        filters.push(
+          `[${current}][logo]overlay=${logoX}:${margin}:eof_action=repeat:repeatlast=1[vlogo]`
+        );
+        current = "vlogo";
+      }
+      if (titleOverlayPath) {
+        const escaped = titleOverlayPath.replace(/\\/g, "\\\\").replace(/:/g, "\\:").replace(/'/g, "\\'");
+        filters.push(`[${current}]subtitles='${escaped}'[vout]`);
+        current = "vout";
+      }
+      if (current !== "vout") {
+        filters[filters.length - 1] = filters[filters.length - 1].replace("[vlogo]", "[vout]");
+      }
+      args.push("-filter_complex", filters.join(";"), "-map", "[vout]", "-map", "0:a:0?");
     }
     args.push(
       "-c:v",
@@ -2200,7 +2575,7 @@ inpoint ${inpoint.toFixed(3)}` : file;
     if (secondary && secondary.ip.trim() !== "") {
       const primaryUrl = `udp://${outputIp}:${outputPort}?pkt_size=1316`;
       const secondaryUrl = `udp://${secondary.ip}:${secondary.port}?pkt_size=1316`;
-      if (!logoPath) args.push("-map", "0");
+      if (!logoPath && !titleOverlayPath) args.push("-map", "0");
       args.push("-f", "tee", `[f=mpegts]${primaryUrl}|[f=mpegts]${secondaryUrl}`);
     } else {
       args.push("-pkt_size", "1316", url);
@@ -2211,7 +2586,7 @@ inpoint ${inpoint.toFixed(3)}` : file;
    * Build human-readable FFmpeg command string (for display in UI).
    * Shows the single-file command for a given episode file path.
    */
-  buildFfmpegCommand(filePath, outputIp, outputPort, bitrateMbps, resolution, protocol, sourceIp) {
+  buildFfmpegCommand(filePath, outputIp, outputPort, bitrateMbps, resolution, protocol, sourceIp, live = false) {
     const args = this.buildFfmpegArgs(
       filePath,
       outputIp,
@@ -2220,8 +2595,11 @@ inpoint ${inpoint.toFixed(3)}` : file;
       resolution,
       protocol,
       sourceIp,
-      false
+      false,
       // single-file preview
+      true,
+      null,
+      live
     );
     return "ffmpeg " + args.map((a) => a.includes(" ") ? `"${a}"` : a).join(" ");
   }
@@ -2383,13 +2761,2105 @@ async function handleUpload(req, res) {
   }
 }
 
+// server/publicFolderRoute.ts
+import { createWriteStream as createWriteStream3 } from "fs";
+import { mkdir as mkdir5, rename as rename4, rm as rm3, stat as stat2, unlink as unlink2 } from "fs/promises";
+import * as path8 from "path";
+import { pipeline as pipeline3 } from "stream/promises";
+
+// server/publicFolderStore.ts
+import { createWriteStream as createWriteStream2 } from "fs";
+import { access as access3, cp, mkdir as mkdir4, readdir, readFile as readFile2, rename as rename3, rm as rm2, stat, writeFile } from "fs/promises";
+import * as path7 from "path";
+import { pipeline as pipeline2 } from "stream/promises";
+import { timingSafeEqual } from "crypto";
+var PUBLIC_FOLDER_NAME = "Public";
+var PublicFolderError = class extends Error {
+  statusCode;
+  constructor(message, statusCode = 503) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+};
+function safeEqual(a, b) {
+  const left = Buffer.from(a, "utf8");
+  const right = Buffer.from(b, "utf8");
+  if (left.length !== right.length) return false;
+  return timingSafeEqual(left, right);
+}
+function publicCredentials() {
+  return {
+    user: process.env.PLAYOUT_PUBLIC_USER?.trim() || "admin",
+    password: process.env.PLAYOUT_PUBLIC_PASSWORD || "admin@123"
+  };
+}
+function isPublicAuthAuthorized(req) {
+  const { user, password } = publicCredentials();
+  const rawHeader = req.headers.authorization;
+  const header = Array.isArray(rawHeader) ? rawHeader[0] ?? "" : rawHeader ?? "";
+  const match = /^Basic\s+(.+)$/i.exec(header);
+  if (!match) return false;
+  const decoded = Buffer.from(match[1], "base64").toString("utf8");
+  const separator = decoded.indexOf(":");
+  if (separator < 0) return false;
+  const suppliedUser = decoded.slice(0, separator);
+  const suppliedPassword = decoded.slice(separator + 1);
+  return safeEqual(suppliedUser, user) && safeEqual(suppliedPassword, password);
+}
+function requirePublicAuth(req, res, next) {
+  if (isPublicAuthAuthorized(req)) {
+    next();
+    return;
+  }
+  res.setHeader("WWW-Authenticate", 'Basic realm="Playout Public NAS", charset="UTF-8"');
+  res.status(401).type("text/plain").send("Authentication required");
+}
+async function resolvePublicRoot() {
+  const override = process.env.PLAYOUT_PUBLIC_DIR?.trim();
+  if (override) {
+    await mkdir4(override, { recursive: true });
+    return override;
+  }
+  const configuredRoot = await configuredUploadDir();
+  if (configuredRoot) {
+    try {
+      await access3(path7.join(configuredRoot, UPLOAD_READY_MARKER));
+    } catch {
+      throw new PublicFolderError(
+        `Public folder is unavailable: the NAS upload folder (${configuredRoot}) is not mounted or ready`
+      );
+    }
+    const publicRoot = path7.join(configuredRoot, PUBLIC_FOLDER_NAME);
+    await mkdir4(publicRoot, { recursive: true });
+    return publicRoot;
+  }
+  const localRoot = path7.join(process.cwd(), "media", PUBLIC_FOLDER_NAME);
+  await mkdir4(localRoot, { recursive: true });
+  return localRoot;
+}
+function normalizeRelative(input) {
+  if (typeof input !== "string") return "";
+  const raw = input.replace(/\\/g, "/").trim();
+  if (!raw || raw === "/" || raw === ".") return "";
+  const segments = raw.split("/").filter((segment) => segment.length > 0);
+  if (segments.some((segment) => segment === "." || segment === ".." || segment.startsWith("."))) {
+    return null;
+  }
+  return segments.join("/");
+}
+function resolveWithin(root, relative) {
+  const absoluteRoot = path7.resolve(root);
+  const target = path7.resolve(absoluteRoot, relative);
+  if (target === absoluteRoot) return target;
+  return target.startsWith(absoluteRoot + path7.sep) ? target : null;
+}
+function sanitizeEntryName(input) {
+  const base = path7.basename(input).replace(/[\u0000-\u001f<>:"/\\|?*]+/g, "_").trim().replace(/^\.+/, "");
+  if (!base || base === "." || base === "..") return null;
+  return base.slice(0, 240);
+}
+async function uniqueDestination(dir, filename) {
+  const ext = path7.extname(filename);
+  const stem = path7.basename(filename, ext);
+  let candidate = path7.join(dir, filename);
+  for (let i = 1; ; i++) {
+    try {
+      await access3(candidate);
+      candidate = path7.join(dir, `${stem}-${i}${ext}`);
+    } catch {
+      return candidate;
+    }
+  }
+}
+async function listPublicItems(root, relative) {
+  const directory = resolveWithin(root, relative);
+  if (!directory) throw new PublicFolderError("Invalid path", 400);
+  const dirents = await readdir(directory, { withFileTypes: true });
+  const items = [];
+  for (const dirent of dirents) {
+    if (dirent.name.startsWith(".")) continue;
+    if (!dirent.isDirectory() && !dirent.isFile()) continue;
+    const fullPath = path7.join(directory, dirent.name);
+    try {
+      const info = await stat(fullPath);
+      items.push({
+        name: dirent.name,
+        relative: relative ? `${relative}/${dirent.name}` : dirent.name,
+        isDir: info.isDirectory(),
+        size: Number(info.size),
+        mtimeMs: Number(info.mtimeMs)
+      });
+    } catch {
+    }
+  }
+  items.sort(
+    (a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name, void 0, { numeric: true, sensitivity: "base" })
+  );
+  return items;
+}
+function requiredRelative(input, message = "Invalid path") {
+  const relative = normalizeRelative(input);
+  if (relative === null) throw new PublicFolderError(message, 400);
+  return relative;
+}
+function errorCode(error) {
+  return error?.code;
+}
+async function statOrNull(target) {
+  try {
+    return await stat(target);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return null;
+    throw error;
+  }
+}
+async function getPublicItem(relativeInput) {
+  const root = await resolvePublicRoot();
+  const relative = requiredRelative(relativeInput);
+  const absolute = resolveWithin(root, relative);
+  if (!absolute) throw new PublicFolderError("Invalid path", 400);
+  const info = await statOrNull(absolute);
+  if (!info) throw new PublicFolderError("Item not found", 404);
+  if (!info.isFile() && !info.isDirectory()) {
+    throw new PublicFolderError("Only files and folders are supported", 400);
+  }
+  return { root, relative, absolute, info };
+}
+async function listPublicDirectory(relativeInput) {
+  const item = await getPublicItem(relativeInput);
+  if (!item.info.isDirectory()) throw new PublicFolderError("Folder not found", 404);
+  const items = await listPublicItems(item.root, item.relative);
+  return { root: item.root, relative: item.relative, items, mtimeMs: Number(item.info.mtimeMs) };
+}
+async function createPublicFolder(parentInput, rawName) {
+  const root = await resolvePublicRoot();
+  const parentRelative = requiredRelative(parentInput, "Invalid folder path");
+  const name = sanitizeEntryName(typeof rawName === "string" ? rawName : "");
+  if (!name) throw new PublicFolderError("A valid folder name is required", 400);
+  const parent = resolveWithin(root, parentRelative);
+  if (!parent) throw new PublicFolderError("Invalid folder path", 400);
+  const parentInfo = await statOrNull(parent);
+  if (!parentInfo?.isDirectory()) throw new PublicFolderError("Parent folder not found", 404);
+  const target = path7.join(parent, name);
+  try {
+    await mkdir4(target);
+  } catch (error) {
+    if (errorCode(error) === "EEXIST") throw new PublicFolderError(`"${name}" already exists`, 409);
+    throw error;
+  }
+  return { success: true, name, path: parentRelative ? `${parentRelative}/${name}` : name };
+}
+async function deletePublicItem(relativeInput) {
+  const root = await resolvePublicRoot();
+  const relative = requiredRelative(relativeInput, "Invalid item path");
+  if (!relative) throw new PublicFolderError("An item path is required", 400);
+  const target = resolveWithin(root, relative);
+  if (!target || target === path7.resolve(root)) throw new PublicFolderError("Invalid item path", 400);
+  const info = await statOrNull(target);
+  if (!info) throw new PublicFolderError("Item not found", 404);
+  if (!info.isFile() && !info.isDirectory()) {
+    throw new PublicFolderError("Only files and folders can be deleted", 400);
+  }
+  await rm2(target, { recursive: info.isDirectory(), force: false });
+  return { success: true, path: relative };
+}
+async function uploadPublicFile(parentInput, rawFilename, input) {
+  const root = await resolvePublicRoot();
+  const relative = requiredRelative(parentInput, "Invalid folder path");
+  const filename = sanitizeEntryName(typeof rawFilename === "string" ? rawFilename : "");
+  if (!filename) throw new PublicFolderError("A valid filename is required", 400);
+  const directory = resolveWithin(root, relative);
+  if (!directory) throw new PublicFolderError("Invalid folder path", 400);
+  const info = await statOrNull(directory);
+  if (!info?.isDirectory()) throw new PublicFolderError("Target folder not found", 404);
+  const destination = await uniqueDestination(directory, filename);
+  const tempPath = path7.join(directory, `.upload-${Date.now()}-${Math.random().toString(36).slice(2)}.part`);
+  try {
+    await pipeline2(input, createWriteStream2(tempPath));
+    await rename3(tempPath, destination);
+  } catch (error) {
+    await rm2(tempPath, { force: true }).catch(() => {
+    });
+    throw new PublicFolderError(`Upload failed: ${error.message}`, 500);
+  }
+  const saved = await stat(destination);
+  const savedName = path7.basename(destination);
+  return {
+    success: true,
+    filename: savedName,
+    path: relative ? `${relative}/${savedName}` : savedName,
+    size: saved.size
+  };
+}
+async function prepareExactFileTarget(relativeInput, overwrite) {
+  const root = await resolvePublicRoot();
+  const relative = requiredRelative(relativeInput, "Invalid file path");
+  if (!relative) throw new PublicFolderError("A file path is required", 400);
+  const target = resolveWithin(root, relative);
+  if (!target) throw new PublicFolderError("Invalid file path", 400);
+  const parent = path7.dirname(target);
+  const parentInfo = await statOrNull(parent);
+  if (!parentInfo?.isDirectory()) throw new PublicFolderError("Destination folder not found", 409);
+  const existing = await statOrNull(target);
+  if (existing && !existing.isFile()) throw new PublicFolderError("Destination is a folder", 409);
+  if (existing && !overwrite) throw new PublicFolderError("File already exists", 409);
+  return { root, relative, target, parent, existed: Boolean(existing) };
+}
+async function writePublicFile(relativeInput, input, overwrite = true) {
+  const { relative, target, parent, existed } = await prepareExactFileTarget(relativeInput, overwrite);
+  const tempPath = path7.join(parent, `.upload-${Date.now()}-${Math.random().toString(36).slice(2)}.part`);
+  try {
+    await pipeline2(input, createWriteStream2(tempPath));
+    await rename3(tempPath, target);
+  } catch (error) {
+    await rm2(tempPath, { force: true }).catch(() => {
+    });
+    throw new PublicFolderError(`Upload failed: ${error.message}`, 500);
+  }
+  const saved = await stat(target);
+  return {
+    success: true,
+    filename: path7.basename(target),
+    path: relative,
+    size: saved.size,
+    overwritten: existed
+  };
+}
+async function writePublicBuffer(relativeInput, buffer, overwrite = true) {
+  const { relative, target, parent, existed } = await prepareExactFileTarget(relativeInput, overwrite);
+  const tempPath = path7.join(parent, `.upload-${Date.now()}-${Math.random().toString(36).slice(2)}.part`);
+  try {
+    await writeFile(tempPath, buffer);
+    await rename3(tempPath, target);
+  } catch (error) {
+    await rm2(tempPath, { force: true }).catch(() => {
+    });
+    throw error;
+  }
+  return {
+    success: true,
+    filename: path7.basename(target),
+    path: relative,
+    size: buffer.length,
+    overwritten: existed
+  };
+}
+async function readPublicFileBuffer(relativeInput, maxBytes) {
+  const item = await getPublicItem(relativeInput);
+  if (!item.relative) throw new PublicFolderError("A file path is required", 400);
+  if (!item.info.isFile()) throw new PublicFolderError("Not a file", 400);
+  if (item.info.size > maxBytes) {
+    throw new PublicFolderError(
+      `File is too large to read through this tool (${item.info.size} bytes; limit ${maxBytes} bytes). Use the API or WebDAV to download it.`,
+      413
+    );
+  }
+  const buffer = await readFile2(item.absolute);
+  return { ...item, buffer };
+}
+async function prepareDestination(source, destinationInput, overwrite) {
+  const destinationRelative2 = requiredRelative(destinationInput, "Invalid destination path");
+  if (!destinationRelative2) throw new PublicFolderError("A destination path is required", 400);
+  const destination = resolveWithin(source.root, destinationRelative2);
+  if (!destination) throw new PublicFolderError("Invalid destination path", 400);
+  if (destination === path7.resolve(source.root)) {
+    throw new PublicFolderError("Invalid destination path", 400);
+  }
+  if (destination === source.absolute) {
+    return { destinationRelative: destinationRelative2, destination, samePath: true, existed: true };
+  }
+  if (source.info.isDirectory() && destination.startsWith(source.absolute + path7.sep)) {
+    throw new PublicFolderError("Cannot move or copy a folder into itself", 400);
+  }
+  const destinationParent = path7.dirname(destination);
+  const parentInfo = await statOrNull(destinationParent);
+  if (!parentInfo?.isDirectory()) throw new PublicFolderError("Destination folder not found", 409);
+  const existing = await statOrNull(destination);
+  if (existing && !overwrite) throw new PublicFolderError("Destination already exists", 409);
+  if (existing) await rm2(destination, { recursive: existing.isDirectory(), force: false });
+  return { destinationRelative: destinationRelative2, destination, samePath: false, existed: Boolean(existing) };
+}
+async function movePublicItem(fromInput, toInput, overwrite = true) {
+  const source = await getPublicItem(fromInput);
+  if (!source.relative) throw new PublicFolderError("A source path is required", 400);
+  const dest = await prepareDestination(source, toInput, overwrite);
+  if (!dest.samePath) await rename3(source.absolute, dest.destination);
+  return {
+    success: true,
+    from: source.relative,
+    to: dest.destinationRelative,
+    overwritten: dest.existed && !dest.samePath
+  };
+}
+async function copyPublicItem(fromInput, toInput, overwrite = true) {
+  const source = await getPublicItem(fromInput);
+  if (!source.relative) throw new PublicFolderError("A source path is required", 400);
+  const dest = await prepareDestination(source, toInput, overwrite);
+  if (!dest.samePath) {
+    await cp(source.absolute, dest.destination, {
+      recursive: source.info.isDirectory(),
+      force: false,
+      errorOnExist: true,
+      preserveTimestamps: true
+    });
+  }
+  return {
+    success: true,
+    from: source.relative,
+    to: dest.destinationRelative,
+    overwritten: dest.existed && !dest.samePath
+  };
+}
+
+// server/publicFolderRoute.ts
+function escapeHtml(value) {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function formatSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unit = -1;
+  do {
+    value /= 1024;
+    unit++;
+  } while (value >= 1024 && unit < units.length - 1);
+  return `${value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2)} ${units[unit]}`;
+}
+function formatDate(time) {
+  try {
+    return new Intl.DateTimeFormat("en-GB", {
+      year: "numeric",
+      month: "short",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit"
+    }).format(new Date(time));
+  } catch {
+    return "";
+  }
+}
+function folderHref(relative) {
+  return relative ? `/public/?path=${encodeURIComponent(relative)}` : "/public/";
+}
+function fileHref(relative, download = false) {
+  const query = new URLSearchParams({ path: relative });
+  if (download) query.set("download", "1");
+  return `/public/file?${query.toString()}`;
+}
+function shapeIcon(isDir) {
+  return isDir ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>' : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h8l4 4v16H6z"/><path d="M14 2v4h4"/></svg>';
+}
+function renderDirectoryPage(root, relative, items) {
+  const segments = relative ? relative.split("/") : [];
+  const breadcrumbs = [`<a href="/public/">Public</a>`];
+  let accumulated = "";
+  for (const segment of segments) {
+    accumulated = accumulated ? `${accumulated}/${segment}` : segment;
+    breadcrumbs.push(`<span class="sep">/</span><a href="${folderHref(accumulated)}">${escapeHtml(segment)}</a>`);
+  }
+  const rows = items.map((item) => {
+    const href = item.isDir ? folderHref(item.relative) : fileHref(item.relative);
+    const deleteButton = `<button type="button" class="button danger delete-button" data-path="${escapeHtml(item.relative)}" data-name="${escapeHtml(item.name)}" data-dir="${item.isDir ? "1" : "0"}">Delete</button>`;
+    const action = item.isDir ? `<a class="button" href="${href}">Open</a>${deleteButton}` : `<a class="button" href="${href}">Open</a><a class="button secondary" href="${fileHref(item.relative, true)}">Download</a>${deleteButton}`;
+    const meta = item.isDir ? "Folder" : `${formatSize(item.size)} \xB7 ${formatDate(item.mtimeMs)}`;
+    return `<div class="row">
+        <div class="file-icon ${item.isDir ? "folder" : "file"}">${shapeIcon(item.isDir)}</div>
+        <div class="file-main">
+          <a class="name" href="${href}" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</a>
+          <div class="meta">${escapeHtml(meta)}</div>
+        </div>
+        <div class="actions">${action}</div>
+      </div>`;
+  }).join("\n");
+  const listing = rows || `<div class="empty">This folder is empty yet. Use <strong>Upload files</strong> or <strong>New folder</strong> to add content.</div>`;
+  const title = relative ? `Public / ${relative}` : "Public NAS";
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${escapeHtml(title)}</title>
+  <style>
+    :root { color-scheme: dark; --bg:#0b1220; --panel:#121c31; --panel-2:#182541; --line:#263657; --text:#e8eefc; --muted:#94a6c7; --accent:#4f8cff; --accent-2:#22c55e; --danger:#ff6b6b; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; background: radial-gradient(1200px 600px at 15% -10%, #173261 0%, transparent 55%), var(--bg); color:var(--text); min-height:100vh; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 28px 16px 60px; }
+    header { display:flex; flex-wrap:wrap; gap:16px; align-items:center; justify-content:space-between; margin-bottom:18px; }
+    .brand { display:flex; align-items:center; gap:12px; min-width:0; }
+    .brand-mark { width:46px; height:46px; border-radius:14px; display:grid; place-items:center; background:linear-gradient(135deg,#2b5fd9,#1a3d91); box-shadow:0 8px 24px rgba(38,90,210,.35); flex:0 0 auto; }
+    .brand-mark svg { width:26px; height:26px; fill:none; stroke:#fff; stroke-width:1.8; }
+    .brand h1 { font-size:20px; margin:0; line-height:1.2; }
+    .brand p { margin:3px 0 0; color:var(--muted); font-size:12px; }
+    .toolbar { display:flex; gap:8px; flex-wrap:wrap; }
+    button, .button { appearance:none; border:1px solid transparent; border-radius:10px; padding:9px 14px; font-size:13px; font-weight:600; color:#fff; background:var(--accent); cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; justify-content:center; gap:6px; transition:filter .15s ease, background .15s ease; white-space:nowrap; }
+    button:hover, .button:hover { filter:brightness(1.1); }
+    button:disabled { opacity:.55; cursor:not-allowed; }
+    button.success { background:#1f9d55; }
+    .button.secondary { background:var(--panel-2); border-color:var(--line); color:var(--text); }
+    .button.danger { background:rgba(255,107,107,.14); border-color:rgba(255,107,107,.45); color:#ff9c9c; }
+    .button.danger:hover { background:rgba(255,107,107,.24); }
+    .panel { background:rgba(18,28,49,.9); border:1px solid var(--line); border-radius:16px; overflow:hidden; box-shadow:0 18px 50px rgba(0,0,0,.28); }
+    .crumbs { padding:12px 16px; border-bottom:1px solid var(--line); color:var(--muted); font-size:13px; overflow-wrap:anywhere; }
+    .crumbs a { color:var(--text); text-decoration:none; }
+    .crumbs a:hover { color:#8ab4ff; }
+    .crumbs .sep { margin:0 7px; color:#506486; }
+    .rows { display:flex; flex-direction:column; }
+    .row { display:flex; align-items:center; gap:12px; padding:11px 14px; border-bottom:1px solid rgba(38,54,87,.7); }
+    .row:last-child { border-bottom:0; }
+    .row:hover { background:rgba(79,140,255,.06); }
+    .file-icon { width:38px; height:38px; border-radius:10px; display:grid; place-items:center; flex:0 0 auto; }
+    .file-icon svg { width:21px; height:21px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
+    .file-icon.folder { color:#ffc857; background:rgba(255,200,87,.12); }
+    .file-icon.file { color:#7fb0ff; background:rgba(127,176,255,.12); }
+    .file-main { min-width:0; flex:1; }
+    .name { color:var(--text); text-decoration:none; font-size:14px; font-weight:600; display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .name:hover { color:#8ab4ff; }
+    .meta { color:var(--muted); font-size:11.5px; margin-top:3px; }
+    .actions { display:flex; gap:6px; flex:0 0 auto; }
+    .actions .button { padding:7px 10px; font-size:12px; }
+    .empty { padding:44px 20px; text-align:center; color:var(--muted); font-size:14px; }
+    .status { min-height:22px; margin:12px 2px 0; font-size:12.5px; color:var(--muted); }
+    .status.error { color:var(--danger); }
+    .progress { height:4px; background:rgba(255,255,255,.08); border-radius:99px; overflow:hidden; margin:8px 0 0; display:none; }
+    .progress > div { height:100%; width:0; background:linear-gradient(90deg,#4f8cff,#22c55e); transition:width .15s linear; }
+    .foot { margin-top:14px; color:var(--muted); font-size:11.5px; text-align:center; line-height:1.7; }
+    .foot code { color:#cbd9f5; background:rgba(255,255,255,.06); padding:1px 5px; border-radius:5px; }
+    /* Buffy browser terminal launcher */
+    .chat-launcher { position:fixed; right:18px; bottom:18px; z-index:99; border-radius:999px; padding:11px 16px; background:linear-gradient(135deg,#6f5cff,#2c6cff); box-shadow:0 12px 35px rgba(43,108,255,.45); display:flex; align-items:center; gap:8px; color:#fff; text-decoration:none; }
+    .chat-launcher svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
+    @media (max-width: 640px) {
+      .chat-launcher { right:14px; bottom:14px; }
+    }
+    @media (max-width: 640px) {
+      .wrap { padding:16px 10px 40px; }
+      .brand h1 { font-size:17px; }
+      .row { padding:10px; gap:9px; flex-wrap:wrap; }
+      .actions { width:100%; padding-left:47px; }
+      .actions .button { flex:1; }
+      .toolbar { width:100%; }
+      .toolbar button { flex:1; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <div class="brand-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M8 12h8M8 15h5"/></svg></div>
+        <div>
+          <h1>Playout Public NAS</h1>
+          <p>Password-protected share \xB7 ${escapeHtml(root)}</p>
+        </div>
+      </div>
+      <div class="toolbar">
+        <a class="button" id="chat-open-button" href="/public/buffy-terminal/" target="_blank" rel="noopener" aria-label="Chat with Buffy">Chat with Buffy</a>
+        <button type="button" class="success" id="upload-button">Upload files</button>
+        <button type="button" id="new-folder-button">New folder</button>
+        <input type="file" id="upload-input" multiple hidden>
+      </div>
+    </header>
+    <div class="panel">
+      <div class="crumbs">${breadcrumbs.join(" ")}</div>
+      <div class="rows">${listing}</div>
+    </div>
+    <div class="progress" id="progress"><div id="progress-bar"></div></div>
+    <div class="status" id="status">Signed in as admin. Files are stored directly in the NAS folder.</div>
+    <div class="foot">Playout Public Share \xB7 only the Public folder is exposed here<br>WebDAV folder: <code>/public/dav/</code> \xB7 REST API: <code>/public/api/files</code> \xB7 MCP: <code>/public/mcp</code></div>
+  </div>
+
+  <a class="chat-launcher" id="chat-launcher" href="/public/buffy-terminal/" target="_blank" rel="noopener" aria-label="Chat with Buffy">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8M8 13h5"/></svg>
+    <span>Chat with Buffy</span>
+  </a>
+
+  <script>
+    (function () {
+      const currentPath = new URLSearchParams(location.search).get("path") || "";
+      const uploadButton = document.getElementById("upload-button");
+      const uploadInput = document.getElementById("upload-input");
+      const newFolderButton = document.getElementById("new-folder-button");
+      const status = document.getElementById("status");
+      const progress = document.getElementById("progress");
+      const progressBar = document.getElementById("progress-bar");
+
+      function setStatus(message, isError) {
+        status.textContent = message;
+        status.className = isError ? "status error" : "status";
+      }
+
+      function requestJson(url, method) {
+        return fetch(url, { method: method || "POST" }).then(async function (response) {
+          const text = await response.text();
+          let data = null;
+          try { data = JSON.parse(text); } catch (error) {}
+          if (!response.ok) throw new Error((data && data.error) || text || ("Request failed (" + response.status + ")"));
+          return data;
+        });
+      }
+
+      function postJson(url) {
+        return requestJson(url, "POST");
+      }
+
+      function uploadOne(file) {
+        return new Promise(function (resolve, reject) {
+          const xhr = new XMLHttpRequest();
+          const query = new URLSearchParams({ path: currentPath, filename: file.name });
+          xhr.open("POST", "/public/upload?" + query.toString());
+          xhr.setRequestHeader("Content-Type", "application/octet-stream");
+          xhr.upload.onprogress = function (event) {
+            if (event.lengthComputable) {
+              const percent = Math.round((event.loaded / event.total) * 100);
+              progressBar.style.width = percent + "%";
+              setStatus("Uploading " + file.name + " \u2014 " + percent + "%");
+            }
+          };
+          xhr.onload = function () {
+            let data = null;
+            try { data = JSON.parse(xhr.responseText); } catch (error) {}
+            if (xhr.status >= 200 && xhr.status < 300) resolve(data || {});
+            else reject(new Error((data && data.error) || ("Upload failed (" + xhr.status + ")")));
+          };
+          xhr.onerror = function () { reject(new Error("Network error while uploading " + file.name)); };
+          xhr.onabort = function () { reject(new Error("Upload aborted")); };
+          xhr.send(file);
+        });
+      }
+
+      uploadButton.addEventListener("click", function () { uploadInput.click(); });
+
+      uploadInput.addEventListener("change", async function () {
+        const files = Array.from(uploadInput.files || []);
+        if (!files.length) return;
+        uploadButton.disabled = true;
+        newFolderButton.disabled = true;
+        progress.style.display = "block";
+        let completed = 0;
+        try {
+          for (const file of files) {
+            setStatus("Uploading " + file.name + " (" + (completed + 1) + "/" + files.length + ")\u2026");
+            await uploadOne(file);
+            completed++;
+          }
+          progressBar.style.width = "100%";
+          setStatus("Upload complete. Refreshing\u2026");
+          setTimeout(function () { location.reload(); }, 450);
+        } catch (error) {
+          setStatus(error.message || String(error), true);
+        } finally {
+          uploadButton.disabled = false;
+          newFolderButton.disabled = false;
+          uploadInput.value = "";
+        }
+      });
+
+      newFolderButton.addEventListener("click", async function () {
+        const name = window.prompt("New folder name:");
+        if (!name || !name.trim()) return;
+        newFolderButton.disabled = true;
+        try {
+          const query = new URLSearchParams({ path: currentPath, name: name.trim() });
+          await postJson("/public/folder?" + query.toString());
+          setStatus("Folder created. Refreshing\u2026");
+          setTimeout(function () { location.reload(); }, 350);
+        } catch (error) {
+          setStatus(error.message || String(error), true);
+        } finally {
+          newFolderButton.disabled = false;
+        }
+      });
+
+      document.querySelectorAll(".delete-button").forEach(function (button) {
+        button.addEventListener("click", async function () {
+          const targetPath = button.dataset.path || "";
+          const name = button.dataset.name || targetPath;
+          const isDir = button.dataset.dir === "1";
+          const message = isDir
+            ? 'Delete folder "' + name + '" and everything inside it? This cannot be undone.'
+            : 'Delete "' + name + '"? This cannot be undone.';
+          if (!window.confirm(message)) return;
+          button.disabled = true;
+          setStatus("Deleting " + name + "\u2026");
+          try {
+            await requestJson("/public/item?path=" + encodeURIComponent(targetPath), "DELETE");
+            setStatus("Deleted. Refreshing\u2026");
+            setTimeout(function () { location.reload(); }, 350);
+          } catch (error) {
+            setStatus(error.message || String(error), true);
+            button.disabled = false;
+          }
+        });
+      });
+
+      window.addEventListener("dragover", function (event) { event.preventDefault(); });
+      window.addEventListener("drop", async function (event) {
+        event.preventDefault();
+        const files = Array.from((event.dataTransfer && event.dataTransfer.files) || []);
+        if (!files.length) return;
+        uploadButton.disabled = true;
+        newFolderButton.disabled = true;
+        progress.style.display = "block";
+        try {
+          for (let i = 0; i < files.length; i++) {
+            setStatus("Uploading " + files[i].name + " (" + (i + 1) + "/" + files.length + ")\u2026");
+            await uploadOne(files[i]);
+          }
+          progressBar.style.width = "100%";
+          setStatus("Upload complete. Refreshing\u2026");
+          setTimeout(function () { location.reload(); }, 450);
+        } catch (error) {
+          setStatus(error.message || String(error), true);
+        } finally {
+          uploadButton.disabled = false;
+          newFolderButton.disabled = false;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>`;
+}
+function wrapAsync(handler) {
+  return (req, res, next) => {
+    handler(req, res).catch((error) => {
+      if (res.headersSent) {
+        next(error);
+        return;
+      }
+      console.error("[PublicFolder] Request failed:", error);
+      const code = error?.code;
+      const status = error instanceof PublicFolderError ? error.statusCode : code === "ENOENT" ? 404 : code === "EACCES" || code === "EROFS" ? 503 : 500;
+      const message = error instanceof PublicFolderError ? error.message : error.message || "Public folder is unavailable";
+      res.status(status).type("text/plain").send(message);
+    });
+  };
+}
+function registerPublicFolderRoute(app) {
+  app.use("/public", requirePublicAuth);
+  app.use("/public", (req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    if (!req.originalUrl.split("?")[0].startsWith("/public/buffy-terminal")) {
+      res.setHeader(
+        "Content-Security-Policy",
+        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; media-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+      );
+    }
+    next();
+  });
+  const directoryHandler = wrapAsync(async (req, res) => {
+    const root = await resolvePublicRoot();
+    const relative = normalizeRelative(req.query.path);
+    if (relative === null) {
+      res.status(400).type("text/plain").send("Invalid folder path");
+      return;
+    }
+    const directory = resolveWithin(root, relative);
+    if (!directory) {
+      res.status(400).type("text/plain").send("Invalid folder path");
+      return;
+    }
+    let info;
+    try {
+      info = await stat2(directory);
+    } catch (error) {
+      if (error.code === "ENOENT") info = null;
+      else throw error;
+    }
+    if (!info?.isDirectory()) {
+      res.status(404).type("text/plain").send("Folder not found");
+      return;
+    }
+    const items = await listPublicItems(root, relative);
+    res.setHeader("Cache-Control", "no-store");
+    res.type("html").send(renderDirectoryPage(root, relative, items));
+  });
+  app.get("/public", directoryHandler);
+  app.get("/public/", directoryHandler);
+  app.get(
+    "/public/file",
+    wrapAsync(async (req, res) => {
+      const root = await resolvePublicRoot();
+      const relative = normalizeRelative(req.query.path);
+      if (!relative) {
+        res.status(400).type("text/plain").send("A file path is required");
+        return;
+      }
+      if (relative === null) {
+        res.status(400).type("text/plain").send("Invalid file path");
+        return;
+      }
+      const target = resolveWithin(root, relative);
+      if (!target) {
+        res.status(400).type("text/plain").send("Invalid file path");
+        return;
+      }
+      let info;
+      try {
+        info = await stat2(target);
+      } catch (error) {
+        if (error.code === "ENOENT") info = null;
+        else throw error;
+      }
+      if (!info?.isFile()) {
+        res.status(404).type("text/plain").send("File not found");
+        return;
+      }
+      res.setHeader("Cache-Control", "private, max-age=0, must-revalidate");
+      if (req.query.download === "1") {
+        res.download(target, path8.basename(target), (error) => {
+          if (error && !res.headersSent) res.status(404).type("text/plain").send("File not found");
+        });
+      } else {
+        res.sendFile(target, { dotfiles: "deny" }, (error) => {
+          if (error && !res.headersSent) res.status(404).type("text/plain").send("File not found");
+        });
+      }
+    })
+  );
+  app.post(
+    "/public/upload",
+    wrapAsync(async (req, res) => {
+      const root = await resolvePublicRoot();
+      const relative = normalizeRelative(req.query.path);
+      const rawFilename = typeof req.query.filename === "string" ? req.query.filename : "";
+      if (relative === null) {
+        res.status(400).json({ error: "Invalid folder path" });
+        return;
+      }
+      const filename = sanitizeEntryName(rawFilename);
+      if (!filename) {
+        res.status(400).json({ error: "A valid filename is required" });
+        return;
+      }
+      const directory = resolveWithin(root, relative);
+      if (!directory) {
+        res.status(400).json({ error: "Invalid folder path" });
+        return;
+      }
+      let info;
+      try {
+        info = await stat2(directory);
+      } catch (error) {
+        if (error.code === "ENOENT") info = null;
+        else throw error;
+      }
+      if (!info?.isDirectory()) {
+        res.status(404).json({ error: "Target folder not found" });
+        return;
+      }
+      const destination = await uniqueDestination(directory, filename);
+      const tempPath = path8.join(
+        directory,
+        `.upload-${Date.now()}-${Math.random().toString(36).slice(2)}.part`
+      );
+      try {
+        await pipeline3(req, createWriteStream3(tempPath));
+        await rename4(tempPath, destination);
+      } catch (error) {
+        await unlink2(tempPath).catch(() => {
+        });
+        res.status(500).json({ error: `Upload failed: ${error.message}` });
+        return;
+      }
+      const saved = await stat2(destination);
+      const savedName = path8.basename(destination);
+      res.json({
+        success: true,
+        filename: savedName,
+        path: relative ? `${relative}/${savedName}` : savedName,
+        size: saved.size
+      });
+    })
+  );
+  app.post(
+    "/public/folder",
+    wrapAsync(async (req, res) => {
+      const root = await resolvePublicRoot();
+      const relative = normalizeRelative(req.query.path);
+      const rawName = typeof req.query.name === "string" ? req.query.name : "";
+      if (relative === null) {
+        res.status(400).json({ error: "Invalid folder path" });
+        return;
+      }
+      const name = sanitizeEntryName(rawName);
+      if (!name) {
+        res.status(400).json({ error: "A valid folder name is required" });
+        return;
+      }
+      const parent = resolveWithin(root, relative);
+      if (!parent) {
+        res.status(400).json({ error: "Invalid folder path" });
+        return;
+      }
+      let parentInfo;
+      try {
+        parentInfo = await stat2(parent);
+      } catch (error) {
+        if (error.code === "ENOENT") parentInfo = null;
+        else throw error;
+      }
+      if (!parentInfo?.isDirectory()) {
+        res.status(404).json({ error: "Parent folder not found" });
+        return;
+      }
+      const target = path8.join(parent, name);
+      try {
+        await mkdir5(target);
+      } catch (error) {
+        if (error.code === "EEXIST") {
+          res.status(409).json({ error: `"${name}" already exists` });
+          return;
+        }
+        throw error;
+      }
+      res.json({ success: true, name, path: relative ? `${relative}/${name}` : name });
+    })
+  );
+  app.delete(
+    "/public/item",
+    wrapAsync(async (req, res) => {
+      const root = await resolvePublicRoot();
+      const relative = normalizeRelative(req.query.path);
+      if (relative === null) {
+        res.status(400).json({ error: "Invalid item path" });
+        return;
+      }
+      if (!relative) {
+        res.status(400).json({ error: "An item path is required" });
+        return;
+      }
+      const target = resolveWithin(root, relative);
+      if (!target || target === path8.resolve(root)) {
+        res.status(400).json({ error: "Invalid item path" });
+        return;
+      }
+      let info;
+      try {
+        info = await stat2(target);
+      } catch (error) {
+        if (error.code === "ENOENT") {
+          res.status(404).json({ error: "Item not found" });
+          return;
+        }
+        throw error;
+      }
+      if (!info.isFile() && !info.isDirectory()) {
+        res.status(400).json({ error: "Only files and folders can be deleted" });
+        return;
+      }
+      await rm3(target, { recursive: info.isDirectory(), force: false });
+      res.json({ success: true, path: relative });
+    })
+  );
+}
+
+// server/publicApiRoute.ts
+function jsonError(res, error) {
+  const code = error?.code;
+  const status = error instanceof PublicFolderError ? error.statusCode : code === "ENOENT" ? 404 : code === "EACCES" || code === "EROFS" ? 503 : 500;
+  const message = error instanceof PublicFolderError ? error.message : error?.message || "Public folder request failed";
+  res.status(status).json({ success: false, error: message });
+}
+function wrapJson(handler) {
+  return (req, res, _next) => {
+    handler(req, res).catch((error) => {
+      console.error("[PublicAPI] Request failed:", error);
+      if (res.headersSent) return;
+      jsonError(res, error);
+    });
+  };
+}
+function publicUrlFor(item) {
+  if (item.isDir) {
+    return `/public/?${new URLSearchParams({ path: item.relative }).toString()}`;
+  }
+  return `/public/file?${new URLSearchParams({ path: item.relative }).toString()}`;
+}
+function apiUrlFor(item) {
+  if (item.isDir) {
+    return `/public/api/files?${new URLSearchParams({ path: item.relative }).toString()}`;
+  }
+  return `/public/api/file?${new URLSearchParams({ path: item.relative }).toString()}`;
+}
+function serializeItem(item) {
+  return {
+    name: item.name,
+    path: item.relative,
+    type: item.isDir ? "folder" : "file",
+    isDirectory: item.isDir,
+    size: item.size,
+    modifiedAt: new Date(item.mtimeMs).toISOString(),
+    publicUrl: publicUrlFor(item),
+    apiUrl: apiUrlFor(item)
+  };
+}
+function registerPublicApiRoute(app) {
+  app.get(
+    "/public/api/files",
+    wrapJson(async (req, res) => {
+      const listing = await listPublicDirectory(req.query.path);
+      res.json({
+        success: true,
+        path: listing.relative,
+        count: listing.items.length,
+        items: listing.items.map(serializeItem)
+      });
+    })
+  );
+  app.get(
+    "/public/api/info",
+    wrapJson(async (req, res) => {
+      const item = await getPublicItem(req.query.path);
+      const isDir = item.info.isDirectory();
+      res.json({
+        success: true,
+        item: {
+          name: item.relative ? item.relative.split("/").pop() : "Public",
+          path: item.relative,
+          type: isDir ? "folder" : "file",
+          isDirectory: isDir,
+          size: Number(item.info.size),
+          modifiedAt: item.info.mtimeMs ? new Date(Number(item.info.mtimeMs)).toISOString() : null,
+          publicUrl: publicUrlFor({ isDir, relative: item.relative }),
+          apiUrl: apiUrlFor({ isDir, relative: item.relative })
+        }
+      });
+    })
+  );
+  app.get(
+    "/public/api/file",
+    wrapJson(async (req, res) => {
+      const item = await getPublicItem(req.query.path);
+      if (!item.relative || !item.info.isFile()) {
+        res.status(404).json({ success: false, error: "File not found" });
+        return;
+      }
+      res.setHeader("Cache-Control", "private, max-age=0, must-revalidate");
+      if (req.query.download === "1") {
+        res.download(item.absolute, item.relative.split("/").pop() || "download", (error) => {
+          if (error && !res.headersSent) jsonError(res, error);
+        });
+      } else {
+        res.sendFile(item.absolute, { dotfiles: "deny" }, (error) => {
+          if (error && !res.headersSent) jsonError(res, error);
+        });
+      }
+    })
+  );
+  app.post(
+    "/public/api/upload",
+    wrapJson(async (req, res) => {
+      const result = await uploadPublicFile(req.query.path, req.query.filename, req);
+      res.json(result);
+    })
+  );
+  app.put(
+    "/public/api/file",
+    wrapJson(async (req, res) => {
+      const overwrite = req.query.overwrite !== "0" && req.query.overwrite !== "false";
+      const result = await writePublicFile(req.query.path, req, overwrite);
+      res.status(result.overwritten ? 200 : 201).json(result);
+    })
+  );
+  app.delete(
+    "/public/api/item",
+    wrapJson(async (req, res) => {
+      const result = await deletePublicItem(req.query.path);
+      res.json(result);
+    })
+  );
+  app.post(
+    "/public/api/folder",
+    wrapJson(async (req, res) => {
+      const result = await createPublicFolder(req.query.path, req.query.name);
+      res.json(result);
+    })
+  );
+  app.post(
+    "/public/api/move",
+    wrapJson(async (req, res) => {
+      const overwrite = req.query.overwrite !== "0" && req.query.overwrite !== "false";
+      const result = await movePublicItem(req.query.from, req.query.to, overwrite);
+      res.json(result);
+    })
+  );
+  app.post(
+    "/public/api/copy",
+    wrapJson(async (req, res) => {
+      const overwrite = req.query.overwrite !== "0" && req.query.overwrite !== "false";
+      const result = await copyPublicItem(req.query.from, req.query.to, overwrite);
+      res.json(result);
+    })
+  );
+}
+
+// server/publicMcpRoute.ts
+import { z } from "zod";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+function jsonText(data) {
+  return {
+    content: [
+      {
+        type: "text",
+        text: typeof data === "string" ? data : JSON.stringify(data, null, 2)
+      }
+    ]
+  };
+}
+function toolError(error) {
+  const message = error instanceof PublicFolderError ? error.message : error?.message || "Public folder request failed";
+  return {
+    isError: true,
+    content: [{ type: "text", text: message }]
+  };
+}
+function publicFileUrl(relative) {
+  return `/public/file?${new URLSearchParams({ path: relative }).toString()}`;
+}
+function publicFolderUrl(relative) {
+  return `/public/?${new URLSearchParams({ path: relative }).toString()}`;
+}
+function apiFileUrl(relative) {
+  return `/public/api/file?${new URLSearchParams({ path: relative }).toString()}`;
+}
+function createPublicMcpServer() {
+  const server = new McpServer({ name: "playout-public-nas", version: "1.0.0" });
+  server.registerTool(
+    "list_directory",
+    {
+      title: "List Public NAS folder",
+      description: "List files and folders inside the Public NAS folder. Path is relative to Public; leave empty for the root.",
+      inputSchema: {
+        path: z.string().optional().describe("Relative folder path, e.g. 'clips' or '' for root")
+      },
+      annotations: { readOnlyHint: true }
+    },
+    async ({ path: relativePath }) => {
+      try {
+        const listing = await listPublicDirectory(relativePath ?? "");
+        return jsonText({
+          path: listing.relative,
+          count: listing.items.length,
+          items: listing.items.map((item) => ({
+            name: item.name,
+            path: item.relative,
+            type: item.isDir ? "folder" : "file",
+            size: item.size,
+            modifiedAt: new Date(item.mtimeMs).toISOString(),
+            publicUrl: item.isDir ? publicFolderUrl(item.relative) : publicFileUrl(item.relative),
+            apiUrl: item.isDir ? `/public/api/files?path=${encodeURIComponent(item.relative)}` : apiFileUrl(item.relative)
+          }))
+        });
+      } catch (error) {
+        return toolError(error);
+      }
+    }
+  );
+  server.registerTool(
+    "get_item_info",
+    {
+      title: "Get Public NAS item info",
+      description: "Get metadata for one file or folder inside the Public NAS folder.",
+      inputSchema: {
+        path: z.string().describe("Relative path inside Public, e.g. 'clips/video.mp4'")
+      },
+      annotations: { readOnlyHint: true }
+    },
+    async ({ path: relativePath }) => {
+      try {
+        const item = await getPublicItem(relativePath);
+        const isDir = item.info.isDirectory();
+        return jsonText({
+          name: item.relative ? item.relative.split("/").pop() : "Public",
+          path: item.relative,
+          type: isDir ? "folder" : "file",
+          size: Number(item.info.size),
+          modifiedAt: new Date(Number(item.info.mtimeMs)).toISOString(),
+          publicUrl: isDir ? publicFolderUrl(item.relative) : publicFileUrl(item.relative),
+          apiUrl: isDir ? `/public/api/files?path=${encodeURIComponent(item.relative)}` : apiFileUrl(item.relative)
+        });
+      } catch (error) {
+        return toolError(error);
+      }
+    }
+  );
+  server.registerTool(
+    "read_file",
+    {
+      title: "Read Public NAS file",
+      description: "Read a file from the Public NAS folder as UTF-8 text or base64. Intended for small files; use the REST API or WebDAV for large media.",
+      inputSchema: {
+        path: z.string().describe("Relative file path inside Public"),
+        encoding: z.enum(["text", "base64"]).optional().describe("How to return the bytes (default text)"),
+        max_bytes: z.number().int().min(1).max(2e7).optional().describe("Safety limit in bytes (default 1000000, max 20000000)")
+      },
+      annotations: { readOnlyHint: true }
+    },
+    async ({ path: relativePath, encoding, max_bytes }) => {
+      try {
+        const chosenEncoding = encoding ?? "text";
+        const limit = max_bytes ?? 1e6;
+        const file = await readPublicFileBuffer(relativePath, limit);
+        return jsonText({
+          path: file.relative,
+          size: file.buffer.length,
+          encoding: chosenEncoding,
+          content: chosenEncoding === "base64" ? file.buffer.toString("base64") : file.buffer.toString("utf8"),
+          publicUrl: publicFileUrl(file.relative)
+        });
+      } catch (error) {
+        return toolError(error);
+      }
+    }
+  );
+  server.registerTool(
+    "write_file",
+    {
+      title: "Write Public NAS file",
+      description: "Create or overwrite a file inside the Public NAS folder using text or base64 content. The parent folder must already exist.",
+      inputSchema: {
+        path: z.string().describe("Relative file path inside Public, e.g. 'notes/info.txt'"),
+        content: z.string().describe("File content"),
+        encoding: z.enum(["text", "base64"]).optional().describe("How content is encoded (default text)"),
+        overwrite: z.boolean().optional().describe("Overwrite an existing file (default true)")
+      },
+      annotations: { destructiveHint: true }
+    },
+    async ({ path: relativePath, content, encoding, overwrite }) => {
+      try {
+        const buffer = Buffer.from(content, encoding === "base64" ? "base64" : "utf8");
+        const result = await writePublicBuffer(relativePath, buffer, overwrite ?? true);
+        return jsonText({
+          ...result,
+          publicUrl: publicFileUrl(result.path),
+          apiUrl: apiFileUrl(result.path)
+        });
+      } catch (error) {
+        return toolError(error);
+      }
+    }
+  );
+  server.registerTool(
+    "create_folder",
+    {
+      title: "Create Public NAS folder",
+      description: "Create a folder inside the Public NAS folder. The parent folder must already exist; use 'clips/2026' style relative paths.",
+      inputSchema: {
+        path: z.string().describe("Relative new folder path inside Public, e.g. 'clips' or 'clips/2026'")
+      },
+      annotations: { destructiveHint: false }
+    },
+    async ({ path: relativePath }) => {
+      try {
+        const normalized = normalizeRelative(relativePath);
+        if (normalized === null) throw new PublicFolderError("Invalid folder path", 400);
+        if (!normalized) throw new PublicFolderError("A folder path is required", 400);
+        const segments = normalized.split("/");
+        const name = segments.pop();
+        const parent = segments.join("/");
+        const result = await createPublicFolder(parent, name);
+        return jsonText({ ...result, publicUrl: publicFolderUrl(result.path) });
+      } catch (error) {
+        return toolError(error);
+      }
+    }
+  );
+  server.registerTool(
+    "delete_item",
+    {
+      title: "Delete Public NAS file or folder",
+      description: "Delete a file or folder inside the Public NAS folder. Deleting a folder removes everything inside it recursively.",
+      inputSchema: {
+        path: z.string().describe("Relative path inside Public to delete")
+      },
+      annotations: { destructiveHint: true }
+    },
+    async ({ path: relativePath }) => {
+      try {
+        return jsonText(await deletePublicItem(relativePath));
+      } catch (error) {
+        return toolError(error);
+      }
+    }
+  );
+  server.registerTool(
+    "move_item",
+    {
+      title: "Move or rename Public NAS item",
+      description: "Move or rename a file or folder inside the Public NAS folder.",
+      inputSchema: {
+        from: z.string().describe("Current relative path inside Public"),
+        to: z.string().describe("New relative path inside Public"),
+        overwrite: z.boolean().optional().describe("Overwrite an existing destination (default true)")
+      },
+      annotations: { destructiveHint: true }
+    },
+    async ({ from, to, overwrite }) => {
+      try {
+        return jsonText(await movePublicItem(from, to, overwrite ?? true));
+      } catch (error) {
+        return toolError(error);
+      }
+    }
+  );
+  server.registerTool(
+    "copy_item",
+    {
+      title: "Copy Public NAS item",
+      description: "Copy a file or folder inside the Public NAS folder.",
+      inputSchema: {
+        from: z.string().describe("Source relative path inside Public"),
+        to: z.string().describe("Destination relative path inside Public"),
+        overwrite: z.boolean().optional().describe("Overwrite an existing destination (default true)")
+      },
+      annotations: { destructiveHint: true }
+    },
+    async ({ from, to, overwrite }) => {
+      try {
+        return jsonText(await copyPublicItem(from, to, overwrite ?? true));
+      } catch (error) {
+        return toolError(error);
+      }
+    }
+  );
+  return server;
+}
+function sendMethodNotAllowed(_req, res) {
+  res.setHeader("Allow", "POST");
+  res.status(405).json({
+    jsonrpc: "2.0",
+    error: { code: -32e3, message: "Method not allowed. Use POST with Streamable HTTP MCP." },
+    id: null
+  });
+}
+function registerPublicMcpRoute(app) {
+  app.post("/public/mcp", async (req, res) => {
+    const server = createPublicMcpServer();
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: void 0,
+      enableJsonResponse: true
+    });
+    const cleanup = () => {
+      void transport.close().catch(() => {
+      });
+      void server.close().catch(() => {
+      });
+    };
+    res.on("close", cleanup);
+    try {
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    } catch (error) {
+      console.error("[PublicMCP] Request failed:", error);
+      cleanup();
+      if (!res.headersSent) {
+        res.status(500).json({
+          jsonrpc: "2.0",
+          error: { code: -32603, message: error?.message || "Internal MCP error" },
+          id: null
+        });
+      }
+    }
+  });
+  app.get("/public/mcp", sendMethodNotAllowed);
+  app.delete("/public/mcp", sendMethodNotAllowed);
+}
+
+// server/publicWebDavRoute.ts
+import { randomUUID } from "crypto";
+import * as path9 from "path";
+var DAV_PREFIX = "/public/dav";
+var ALLOWED_METHODS = "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, PROPPATCH, MOVE, COPY, LOCK, UNLOCK";
+function escapeXml(value) {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+}
+function hrefFor(relative, isDir) {
+  const encoded = relative ? relative.split("/").map((segment) => encodeURIComponent(segment)).join("/") : "";
+  if (!encoded) return `${DAV_PREFIX}/`;
+  return `${DAV_PREFIX}/${encoded}${isDir ? "/" : ""}`;
+}
+function mimeTypeFor(filename) {
+  const ext = path9.extname(filename).toLowerCase();
+  const types = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+    ".mov": "video/quicktime",
+    ".ts": "video/mp2t",
+    ".webm": "video/webm",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+    ".txt": "text/plain; charset=utf-8",
+    ".json": "application/json",
+    ".xml": "application/xml",
+    ".html": "text/html; charset=utf-8",
+    ".pdf": "application/pdf",
+    ".zip": "application/zip"
+  };
+  return types[ext] || "application/octet-stream";
+}
+function requestRelative(req) {
+  const rawPath = req.path || "/";
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    return null;
+  }
+  if (decoded.includes("\0")) return null;
+  return normalizeRelative(decoded);
+}
+function destinationRelative(req) {
+  const header = req.headers.destination;
+  if (typeof header !== "string" || !header.trim()) return null;
+  let pathname;
+  try {
+    pathname = new URL(header, "http://localhost").pathname;
+  } catch {
+    return null;
+  }
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
+  if (decoded.includes("\0")) return null;
+  if (decoded !== DAV_PREFIX && !decoded.startsWith(`${DAV_PREFIX}/`)) return null;
+  return normalizeRelative(decoded.slice(DAV_PREFIX.length));
+}
+function entryXml(entry, index) {
+  const name = entry.relative ? entry.name : "Public";
+  const href = hrefFor(entry.relative, entry.isDir);
+  const resourceType = entry.isDir ? "<D:resourcetype><D:collection/></D:resourcetype>" : "<D:resourcetype/>";
+  const etag = `"${entry.size.toString(16)}-${Math.floor(entry.mtimeMs).toString(16)}-${index}"`;
+  const props = `
+        <D:displayname>${escapeXml(name)}</D:displayname>
+        ${resourceType}
+        <D:getcontentlength>${entry.size}</D:getcontentlength>
+        ${entry.isDir ? "" : `<D:getcontenttype>${escapeXml(mimeTypeFor(name))}</D:getcontenttype>`}
+        <D:getetag>${escapeXml(etag)}</D:getetag>
+        <D:getlastmodified>${new Date(entry.mtimeMs).toUTCString()}</D:getlastmodified>
+        <D:creationdate>${new Date(entry.mtimeMs).toISOString()}</D:creationdate>
+        <D:supportedlock>
+          <D:lockentry>
+            <D:lockscope><D:exclusive/></D:lockscope>
+            <D:locktype><D:write/></D:locktype>
+          </D:lockentry>
+        </D:supportedlock>`;
+  return `  <D:response>
+    <D:href>${escapeXml(href)}</D:href>
+    <D:propstat>
+      <D:prop>${props}
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>`;
+}
+function multiStatusXml(entries) {
+  return `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+${entries.map((entry, index) => entryXml(entry, index)).join("\n")}
+</D:multistatus>
+`;
+}
+function lockXml(token, relative, isDir) {
+  return `<?xml version="1.0" encoding="utf-8"?>
+<D:prop xmlns:D="DAV:">
+  <D:lockdiscovery>
+    <D:activelock>
+      <D:locktype><D:write/></D:locktype>
+      <D:lockscope><D:exclusive/></D:lockscope>
+      <D:depth>${isDir ? "infinity" : "0"}</D:depth>
+      <D:owner><D:href>${escapeXml(DAV_PREFIX)}</D:href></D:owner>
+      <D:timeout>Second-3600</D:timeout>
+      <D:locktoken><D:href>${escapeXml(token)}</D:href></D:locktoken>
+      <D:lockroot><D:href>${escapeXml(hrefFor(relative, isDir))}</D:href></D:lockroot>
+    </D:activelock>
+  </D:lockdiscovery>
+</D:prop>
+`;
+}
+function sendDavError(res, error) {
+  if (res.headersSent) return;
+  const code = error?.code;
+  const status = error instanceof PublicFolderError ? error.statusCode : code === "ENOENT" ? 404 : code === "EACCES" || code === "EROFS" ? 503 : 500;
+  const message = error instanceof PublicFolderError ? error.message : error?.message || "Public folder request failed";
+  res.status(status).type("text/plain").send(message);
+}
+function wrapDav(handler) {
+  return (req, res, _next) => {
+    handler(req, res).catch((error) => {
+      console.error(`[PublicWebDAV] ${req.method} failed:`, error);
+      sendDavError(res, error);
+    });
+  };
+}
+function registerPublicWebDavRoute(app) {
+  app.use("/public/dav", (_req, res, next) => {
+    res.setHeader("DAV", "1, 2");
+    res.setHeader("MS-Author-Via", "DAV");
+    res.setHeader("Accept-Ranges", "bytes");
+    next();
+  });
+  app.use(
+    "/public/dav",
+    wrapDav(async (req, res) => {
+      const method = req.method.toUpperCase();
+      if (method === "OPTIONS") {
+        res.setHeader("Allow", ALLOWED_METHODS);
+        res.status(200).end();
+        return;
+      }
+      if (method === "PROPFIND") {
+        const relative = requestRelative(req);
+        if (relative === null) throw new PublicFolderError("Invalid path", 400);
+        const target = await getPublicItem(relative);
+        const isDir = target.info.isDirectory();
+        const entries = [
+          {
+            relative: target.relative,
+            name: target.relative ? path9.posix.basename(target.relative) : "Public",
+            isDir,
+            size: Number(target.info.size),
+            mtimeMs: Number(target.info.mtimeMs)
+          }
+        ];
+        const depth = String(req.headers.depth ?? "infinity").toLowerCase();
+        if (isDir && depth !== "0") {
+          const listing = await listPublicDirectory(relative);
+          for (const item of listing.items) {
+            entries.push({
+              relative: item.relative,
+              name: item.name,
+              isDir: item.isDir,
+              size: item.size,
+              mtimeMs: item.mtimeMs
+            });
+          }
+        }
+        res.status(207).setHeader("Content-Type", "application/xml; charset=utf-8");
+        res.send(multiStatusXml(entries));
+        return;
+      }
+      if (method === "PROPPATCH") {
+        const relative = requestRelative(req);
+        if (relative === null) throw new PublicFolderError("Invalid path", 400);
+        const target = await getPublicItem(relative);
+        req.resume();
+        const href = escapeXml(hrefFor(target.relative, target.info.isDirectory()));
+        const xml = `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>${href}</D:href>
+    <D:propstat>
+      <D:prop/>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>
+`;
+        res.status(207).setHeader("Content-Type", "application/xml; charset=utf-8");
+        res.send(xml);
+        return;
+      }
+      if (method === "GET" || method === "HEAD") {
+        const relative = requestRelative(req);
+        if (relative === null) throw new PublicFolderError("Invalid path", 400);
+        if (!relative) {
+          res.setHeader("Allow", ALLOWED_METHODS);
+          res.status(405).type("text/plain").send("WebDAV folder listing requires PROPFIND");
+          return;
+        }
+        const item = await getPublicItem(relative);
+        if (!item.info.isFile()) {
+          res.setHeader("Allow", ALLOWED_METHODS);
+          res.status(405).type("text/plain").send("GET only supports files");
+          return;
+        }
+        res.setHeader("Cache-Control", "private, max-age=0, must-revalidate");
+        res.sendFile(item.absolute, { dotfiles: "deny" }, (error) => {
+          if (error && !res.headersSent) sendDavError(res, error);
+        });
+        return;
+      }
+      if (method === "PUT") {
+        const relative = requestRelative(req);
+        if (relative === null) throw new PublicFolderError("Invalid path", 400);
+        if (!relative) {
+          res.status(405).type("text/plain").send("Cannot PUT the root folder");
+          return;
+        }
+        const result = await writePublicFile(relative, req, true);
+        res.status(result.overwritten ? 204 : 201).end();
+        return;
+      }
+      if (method === "DELETE") {
+        const relative = requestRelative(req);
+        if (relative === null) throw new PublicFolderError("Invalid path", 400);
+        if (!relative) {
+          res.status(405).type("text/plain").send("Cannot delete the root folder");
+          return;
+        }
+        await deletePublicItem(relative);
+        res.status(204).end();
+        return;
+      }
+      if (method === "MKCOL") {
+        const relative = requestRelative(req);
+        if (relative === null) throw new PublicFolderError("Invalid path", 400);
+        if (!relative) {
+          res.status(405).type("text/plain").send("Root folder already exists");
+          return;
+        }
+        const parent = path9.posix.dirname(relative);
+        const name = path9.posix.basename(relative);
+        try {
+          await createPublicFolder(parent === "." ? "" : parent, name);
+        } catch (error) {
+          if (error instanceof PublicFolderError) {
+            if (error.statusCode === 409) {
+              res.status(405).type("text/plain").send("Folder already exists");
+              return;
+            }
+            if (error.statusCode === 404) {
+              res.status(409).type("text/plain").send("Parent folder does not exist");
+              return;
+            }
+          }
+          throw error;
+        }
+        res.status(201).end();
+        return;
+      }
+      if (method === "MOVE" || method === "COPY") {
+        const sourceRelative = requestRelative(req);
+        if (sourceRelative === null) throw new PublicFolderError("Invalid path", 400);
+        if (!sourceRelative) {
+          res.status(405).type("text/plain").send("Cannot move or copy the root folder");
+          return;
+        }
+        const destRelative = destinationRelative(req);
+        if (destRelative === null || !destRelative) {
+          res.status(400).type("text/plain").send("A valid Destination header is required");
+          return;
+        }
+        const overwrite = String(req.headers.overwrite ?? "T").toUpperCase() !== "F";
+        const result = method === "MOVE" ? await movePublicItem(sourceRelative, destRelative, overwrite) : await copyPublicItem(sourceRelative, destRelative, overwrite);
+        if (result.overwritten || result.from === result.to) {
+          res.status(204).end();
+        } else {
+          res.status(201).end();
+        }
+        return;
+      }
+      if (method === "LOCK") {
+        const relative = requestRelative(req);
+        if (relative === null) throw new PublicFolderError("Invalid path", 400);
+        const target = await getPublicItem(relative);
+        req.resume();
+        const token = `opaquelocktoken:${randomUUID()}`;
+        res.status(200);
+        res.setHeader("Lock-Token", `<${token}>`);
+        res.setHeader("Content-Type", "application/xml; charset=utf-8");
+        res.send(lockXml(token, target.relative, target.info.isDirectory()));
+        return;
+      }
+      if (method === "UNLOCK") {
+        req.resume();
+        res.status(204).end();
+        return;
+      }
+      res.setHeader("Allow", ALLOWED_METHODS);
+      res.status(405).type("text/plain").send("Method not supported");
+    })
+  );
+}
+
+// server/publicTerminalProxy.ts
+import crypto from "crypto";
+import { mkdir as mkdir6, writeFile as writeFile2 } from "fs/promises";
+import http2 from "http";
+import net2 from "net";
+import * as path10 from "path";
+
+// server/buffyTerminalAttachScript.ts
+var BUFFY_TERMINAL_ATTACH_SCRIPT = `(function () {
+  "use strict";
+  var BASE_PATH = "/public/buffy-terminal";
+  var BASE_URL = window.location.protocol + "//" + window.location.host + BASE_PATH;
+  var NativeWebSocket = window.WebSocket;
+  var terminalSocket = null;
+
+  // Capture ttyd's WebSocket before the bundled app opens it, so we can send
+  // ttyd INPUT frames (type byte 0x30 + UTF-8 bytes) for uploaded file paths.
+  function WrappedWebSocket(url, protocols, options) {
+    var socket;
+    if (arguments.length > 2) socket = new NativeWebSocket(url, protocols, options);
+    else if (arguments.length === 2) socket = new NativeWebSocket(url, protocols);
+    else socket = new NativeWebSocket(url);
+    try {
+      if (String(url).indexOf(BASE_PATH + "/ws") !== -1) {
+        terminalSocket = socket;
+        socket.addEventListener("close", function () {
+          if (terminalSocket === socket) terminalSocket = null;
+        });
+      }
+    } catch (error) {}
+    return socket;
+  }
+  WrappedWebSocket.prototype = NativeWebSocket.prototype;
+  ["CONNECTING", "OPEN", "CLOSING", "CLOSED"].forEach(function (name) {
+    try {
+      Object.defineProperty(WrappedWebSocket, name, { value: NativeWebSocket[name], enumerable: true });
+    } catch (error) {}
+  });
+  try {
+    Object.defineProperty(WrappedWebSocket, "name", { value: "WebSocket" });
+  } catch (error) {}
+  window.WebSocket = WrappedWebSocket;
+
+  function focusTerminal() {
+    var textarea = document.querySelector(".xterm-helper-textarea");
+    if (textarea) {
+      try { textarea.focus(); } catch (error) {}
+    }
+  }
+
+  function sendToTerminal(text) {
+    if (!text) return false;
+    var bytes = new TextEncoder().encode(text);
+    var frame = new Uint8Array(bytes.length + 1);
+    frame[0] = 0x30; // ttyd message type "0" (INPUT)
+    frame.set(bytes, 1);
+    var attempts = 0;
+    function trySend() {
+      if (!terminalSocket || terminalSocket.readyState === 1) {
+        if (terminalSocket) {
+          terminalSocket.send(frame);
+          focusTerminal();
+          return;
+        }
+      }
+      attempts += 1;
+      if (attempts < 200) window.setTimeout(trySend, 50);
+    }
+    trySend();
+    return true;
+  }
+
+  function setStatus(message, isError) {
+    var node = document.getElementById("buffy-attach-status");
+    if (!node) return;
+    node.textContent = message;
+    node.style.color = isError ? "#ff9c9c" : "#dbe6ff";
+  }
+
+  function bootUi() {
+    if (document.getElementById("buffy-attach-bar")) return;
+    var style = document.createElement("style");
+    style.textContent =
+      "#buffy-attach-bar{position:fixed;top:10px;right:12px;z-index:9999;display:flex;align-items:center;gap:8px;font-family:Inter,ui-sans-serif,system-ui,-apple-system,'Segoe UI',sans-serif;font-size:12px;pointer-events:none}" +
+      "#buffy-attach-button{pointer-events:auto;appearance:none;border:1px solid rgba(255,255,255,.25);background:rgba(24,28,38,.92);color:#e8eefc;border-radius:8px;padding:7px 10px;font-size:12px;font-weight:600;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.35)}" +
+      "#buffy-attach-button:hover{background:rgba(79,140,255,.9);border-color:transparent}" +
+      "#buffy-attach-status{pointer-events:none;color:#dbe6ff;background:rgba(12,16,24,.82);padding:6px 9px;border-radius:8px;max-width:320px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}" +
+      "@media (max-width:700px){#buffy-attach-status{display:none}}";
+    document.head.appendChild(style);
+
+    var bar = document.createElement("div");
+    bar.id = "buffy-attach-bar";
+    bar.innerHTML =
+      '<button type="button" id="buffy-attach-button">Attach image / file</button>' +
+      '<span id="buffy-attach-status">Paste, drop, or attach an image/file</span>' +
+      '<input type="file" id="buffy-attach-input" multiple hidden>';
+    document.body.appendChild(bar);
+
+    var button = document.getElementById("buffy-attach-button");
+    var input = document.getElementById("buffy-attach-input");
+    var uploadInFlight = false;
+
+    async function handleFiles(files, trailingText) {
+      if (!files || !files.length) return;
+      if (uploadInFlight) {
+        setStatus("Please wait for the current upload\u2026");
+        return;
+      }
+      uploadInFlight = true;
+      var paths = [];
+      try {
+        for (var i = 0; i < files.length; i++) {
+          var file = files[i];
+          setStatus("Uploading " + (file.name || "file") + " (" + (i + 1) + "/" + files.length + ")\u2026");
+          var url = BASE_URL + "/upload?filename=" + encodeURIComponent(file.name || "pasted-file");
+          var response = await fetch(url, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": file.type || "application/octet-stream" },
+            body: file
+          });
+          var text = await response.text();
+          var data = null;
+          try { data = JSON.parse(text); } catch (error) {}
+          if (!response.ok) {
+            throw new Error((data && data.error) || text || ("Upload failed (" + response.status + ")"));
+          }
+          if (!data || !data.path) throw new Error("Upload response did not include a file path");
+          paths.push(data.path);
+        }
+        var insertion = paths.join(" ");
+        if (trailingText && trailingText.trim()) insertion += " " + trailingText.trim();
+        insertion += " ";
+        sendToTerminal(insertion);
+        setStatus("Added " + paths.length + " file" + (paths.length === 1 ? "" : "s") + " to the prompt \u2014 type your message and press Enter.");
+        window.setTimeout(function () { setStatus("Paste, drop, or attach an image/file"); }, 7000);
+      } catch (error) {
+        setStatus("Attach failed: " + (error && error.message ? error.message : String(error)), true);
+        window.setTimeout(function () { setStatus("Paste, drop, or attach an image/file"); }, 9000);
+      } finally {
+        uploadInFlight = false;
+      }
+    }
+
+    button.addEventListener("click", function () { input.click(); });
+    input.addEventListener("change", function () {
+      var files = Array.prototype.slice.call(input.files || []);
+      input.value = "";
+      handleFiles(files, "");
+    });
+
+    window.addEventListener("paste", function (event) {
+      var clipboard = event.clipboardData;
+      if (!clipboard) return;
+      var files = [];
+      if (clipboard.items) {
+        for (var i = 0; i < clipboard.items.length; i++) {
+          var item = clipboard.items[i];
+          if (item.kind === "file") {
+            var file = item.getAsFile();
+            if (file) files.push(file);
+          }
+        }
+      } else if (clipboard.files) {
+        files = Array.prototype.slice.call(clipboard.files);
+      }
+      if (!files.length) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.stopImmediatePropagation) event.stopImmediatePropagation();
+      var text = "";
+      try { text = clipboard.getData("text/plain") || ""; } catch (error) {}
+      handleFiles(files, text);
+    }, true);
+
+    window.addEventListener("dragover", function (event) {
+      var types = event.dataTransfer && event.dataTransfer.types;
+      if (types && Array.prototype.indexOf.call(types, "Files") !== -1) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    }, true);
+    window.addEventListener("drop", function (event) {
+      var files = event.dataTransfer ? Array.prototype.slice.call(event.dataTransfer.files || []) : [];
+      if (!files.length) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.stopImmediatePropagation) event.stopImmediatePropagation();
+      handleFiles(files, "");
+    }, true);
+  }
+
+  window.__buffyAttach = { sendToTerminal: sendToTerminal };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", bootUi);
+  else bootUi();
+})();`;
+
+// server/publicTerminalProxy.ts
+var TTYD_HOST = "127.0.0.1";
+var TTYD_PORT = Number(process.env.PLAYOUT_BUFFY_TTYD_PORT || 7681);
+var BASE_PATH = "/public/buffy-terminal";
+var ATTACHMENTS_RELATIVE_DIR = "references/chat-uploads";
+var ATTACHMENTS_DIR = path10.join(process.cwd(), "references", "chat-uploads");
+var MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+var HOP_BY_HOP_HEADERS = /* @__PURE__ */ new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade"
+]);
+function requestPathname(rawUrl) {
+  try {
+    return new URL(rawUrl || "/", "http://localhost").pathname;
+  } catch {
+    return "";
+  }
+}
+function rejectSocket(socket, statusLine, headers = "") {
+  if (socket.writable) socket.write(`HTTP/1.1 ${statusLine}\r
+${headers}Connection: close\r
+\r
+`);
+  socket.destroy();
+}
+function unauthorized(res) {
+  res.setHeader("WWW-Authenticate", 'Basic realm="Playout Public NAS", charset="UTF-8"');
+  res.status(401).type("text/plain").send("Authentication required");
+}
+function extensionForMime(rawMime) {
+  const mime = (rawMime || "").toLowerCase().split(";")[0].trim();
+  if (mime === "image/png") return ".png";
+  if (mime === "image/jpeg") return ".jpg";
+  if (mime === "image/gif") return ".gif";
+  if (mime === "image/webp") return ".webp";
+  if (mime === "image/svg+xml") return ".svg";
+  if (mime === "image/bmp") return ".bmp";
+  if (mime === "application/pdf") return ".pdf";
+  if (mime === "text/plain") return ".txt";
+  if (mime === "application/json") return ".json";
+  if (mime === "video/mp4") return ".mp4";
+  return ".bin";
+}
+function sanitizeAttachmentName(rawName, mime) {
+  let name = rawName || "";
+  try {
+    name = decodeURIComponent(name);
+  } catch {
+  }
+  name = path10.basename(name.replace(/\\/g, "/"));
+  name = name.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  if (!name) name = "pasted-file" + extensionForMime(mime);
+  if (!path10.extname(name)) name += extensionForMime(mime);
+  name = name.replace(/[^A-Za-z0-9._()\- ]+/g, "_").replace(/^\.+/, "").slice(0, 100);
+  if (!name) name = "pasted-file" + extensionForMime(mime);
+  return name;
+}
+function injectAttachScript(html) {
+  const tag = `<script src="${BASE_PATH}/attach.js"></script>`;
+  if (html.includes(tag)) return html;
+  const marker = '<script type="text/javascript">';
+  if (html.includes(marker)) return html.replace(marker, tag + marker);
+  if (html.includes("</head>")) return html.replace("</head>", tag + "</head>");
+  return tag + html;
+}
+function proxyHttpRequest(req, res) {
+  const pathname = requestPathname(req.originalUrl);
+  const injectAttach = req.method === "GET" && (pathname === BASE_PATH + "/" || pathname === BASE_PATH + "/index.html");
+  const upstream = http2.request(
+    {
+      host: TTYD_HOST,
+      port: TTYD_PORT,
+      method: req.method,
+      path: req.originalUrl || BASE_PATH + "/",
+      headers: {
+        ...req.headers,
+        host: `${TTYD_HOST}:${TTYD_PORT}`,
+        // Keep upstream HTML uncompressed so the attach helper can be injected.
+        "accept-encoding": "identity"
+      }
+    },
+    (upstreamRes) => {
+      const headers = {};
+      for (const [name, value] of Object.entries(upstreamRes.headers)) {
+        if (value === void 0 || HOP_BY_HOP_HEADERS.has(name.toLowerCase())) continue;
+        headers[name] = Array.isArray(value) ? value.join(", ") : value;
+      }
+      const contentType = String(upstreamRes.headers["content-type"] || "");
+      if (injectAttach && upstreamRes.statusCode === 200 && contentType.includes("text/html")) {
+        const chunks = [];
+        upstreamRes.on("data", (chunk) => chunks.push(chunk));
+        upstreamRes.on("end", () => {
+          if (res.writableEnded || res.destroyed) return;
+          const body = Buffer.from(injectAttachScript(Buffer.concat(chunks).toString("utf8")), "utf8");
+          delete headers["content-length"];
+          delete headers["etag"];
+          headers["content-length"] = String(body.length);
+          headers["cache-control"] = "no-store";
+          res.writeHead(upstreamRes.statusCode || 502, headers);
+          res.end(body);
+        });
+        upstreamRes.on("error", () => {
+          if (res.headersSent) res.destroy();
+          else res.status(502).type("text/plain").send("Buffy terminal proxy error");
+        });
+        return;
+      }
+      res.writeHead(upstreamRes.statusCode || 502, headers);
+      upstreamRes.pipe(res);
+    }
+  );
+  upstream.on("error", (error) => {
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    const code = error.code;
+    const message = code === "ECONNREFUSED" ? "Buffy terminal service is not running (ttyd-buffy). Start it with: systemctl --user start ttyd-buffy" : `Buffy terminal proxy error: ${error.message}`;
+    res.status(code === "ECONNREFUSED" ? 503 : 502).type("text/plain").send(message);
+  });
+  req.on("aborted", () => upstream.destroy());
+  req.pipe(upstream);
+}
+function proxyUpgrade(req, socket, head) {
+  const pathname = requestPathname(req.url);
+  if (pathname !== BASE_PATH && !pathname.startsWith(BASE_PATH + "/")) {
+    rejectSocket(socket, "404 Not Found");
+    return;
+  }
+  if (!isPublicAuthAuthorized(req)) {
+    rejectSocket(socket, "401 Unauthorized", 'WWW-Authenticate: Basic realm="Playout Public NAS", charset="UTF-8"\r\n');
+    return;
+  }
+  const origin = req.headers.origin;
+  const host = req.headers.host;
+  if (origin && host) {
+    try {
+      if (new URL(origin).host !== host) {
+        rejectSocket(socket, "403 Forbidden");
+        return;
+      }
+    } catch {
+      rejectSocket(socket, "403 Forbidden");
+      return;
+    }
+  }
+  const upstream = net2.connect(TTYD_PORT, TTYD_HOST, () => {
+    const headerLines = [];
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      const name = req.rawHeaders[i] ?? "";
+      const value = req.rawHeaders[i + 1] ?? "";
+      if (name.toLowerCase() === "host") {
+        headerLines.push(`Host: ${TTYD_HOST}:${TTYD_PORT}`);
+      } else {
+        headerLines.push(`${name}: ${value}`);
+      }
+    }
+    upstream.write(`${req.method || "GET"} ${req.url || "/"} HTTP/1.1\r
+${headerLines.join("\r\n")}\r
+\r
+`);
+    if (head.length > 0) upstream.write(head);
+    upstream.pipe(socket);
+    socket.pipe(upstream);
+  });
+  upstream.on("error", () => {
+    if (socket.writable) {
+      socket.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+    }
+    socket.destroy();
+  });
+  socket.on("error", () => upstream.destroy());
+  socket.on("close", () => upstream.destroy());
+}
+function registerPublicTerminalProxy(app, server) {
+  app.get(`${BASE_PATH}/attach.js`, (req, res) => {
+    if (!isPublicAuthAuthorized(req)) {
+      unauthorized(res);
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.type("application/javascript").send(BUFFY_TERMINAL_ATTACH_SCRIPT);
+  });
+  app.post(`${BASE_PATH}/upload`, (req, res) => {
+    if (!isPublicAuthAuthorized(req)) {
+      unauthorized(res);
+      return;
+    }
+    const rawFilename = typeof req.query.filename === "string" ? req.query.filename : void 0;
+    const headerFilename = typeof req.headers["x-filename"] === "string" ? req.headers["x-filename"] : void 0;
+    const mime = typeof req.headers["content-type"] === "string" ? req.headers["content-type"] : "application/octet-stream";
+    const safeName2 = sanitizeAttachmentName(rawFilename || headerFilename, mime);
+    const chunks = [];
+    let total = 0;
+    let tooLarge = false;
+    req.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > MAX_ATTACHMENT_BYTES) {
+        tooLarge = true;
+        chunks.length = 0;
+        return;
+      }
+      if (!tooLarge) chunks.push(chunk);
+    });
+    req.on("error", () => {
+      if (!res.headersSent) res.status(400).json({ error: "Upload interrupted" });
+    });
+    req.on("end", () => {
+      if (res.headersSent) return;
+      if (tooLarge) {
+        res.status(413).json({ error: "Attachment is larger than 25 MB" });
+        return;
+      }
+      if (total === 0) {
+        res.status(400).json({ error: "The uploaded file is empty" });
+        return;
+      }
+      void (async () => {
+        try {
+          await mkdir6(ATTACHMENTS_DIR, { recursive: true });
+          const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:T]/g, "").slice(0, 14);
+          const suffix = crypto.randomBytes(4).toString("hex");
+          const filename = `attach-${stamp}-${suffix}-${safeName2}`;
+          const destination = path10.join(ATTACHMENTS_DIR, filename);
+          await writeFile2(destination, Buffer.concat(chunks), { flag: "wx" });
+          res.json({
+            success: true,
+            path: `${ATTACHMENTS_RELATIVE_DIR}/${filename}`,
+            name: safeName2,
+            size: total,
+            mime
+          });
+        } catch (error) {
+          if (!res.headersSent) {
+            res.status(500).json({ error: `Upload failed: ${error.message}` });
+          }
+        }
+      })();
+    });
+  });
+  app.use(BASE_PATH, (req, res, next) => {
+    if (!isPublicAuthAuthorized(req)) {
+      unauthorized(res);
+      return;
+    }
+    if (req.originalUrl === BASE_PATH) {
+      res.redirect(302, BASE_PATH + "/");
+      return;
+    }
+    proxyHttpRequest(req, res);
+  });
+  server.on("upgrade", (req, socket, head) => {
+    const pathname = requestPathname(req.url);
+    if (pathname !== BASE_PATH && !pathname.startsWith(BASE_PATH + "/")) {
+      socket.destroy();
+      return;
+    }
+    proxyUpgrade(req, socket, head);
+  });
+}
+
 // server/routers.ts
-import { readdir, readFile as readFile2 } from "fs/promises";
-import { join as join7 } from "path";
+import { readdir as readdir2, readFile as readFile3 } from "fs/promises";
+import { join as join10 } from "path";
 import { networkInterfaces as networkInterfaces4 } from "os";
 
 // server/_core/systemRouter.ts
-import { z } from "zod";
+import { z as z2 } from "zod";
 
 // server/_core/notification.ts
 import { TRPCError } from "@trpc/server";
@@ -2512,16 +4982,16 @@ var adminProcedure = t.procedure.use(
 // server/_core/systemRouter.ts
 var systemRouter = router({
   health: publicProcedure.input(
-    z.object({
-      timestamp: z.number().min(0, "timestamp cannot be negative")
+    z2.object({
+      timestamp: z2.number().min(0, "timestamp cannot be negative")
     })
   ).query(() => ({
     ok: true
   })),
   notifyOwner: adminProcedure.input(
-    z.object({
-      title: z.string().min(1, "title is required"),
-      content: z.string().min(1, "content is required")
+    z2.object({
+      title: z2.string().min(1, "title is required"),
+      content: z2.string().min(1, "content is required")
     })
   ).mutation(async ({ input }) => {
     const delivered = await notifyOwner(input);
@@ -2532,7 +5002,7 @@ var systemRouter = router({
 });
 
 // server/routers.ts
-import { z as z2 } from "zod";
+import { z as z3 } from "zod";
 import { eq as eq6, asc as asc3, desc as desc2 } from "drizzle-orm";
 import { TRPCError as TRPCError3 } from "@trpc/server";
 
@@ -2610,7 +5080,7 @@ async function runOutputTest(options) {
   if (options.sourceIp) args.push("-localaddr", options.sourceIp);
   args.push(`udp://${options.outputIp}:${options.outputPort}`);
   let stalled = false;
-  const bytesSent = await new Promise((resolve2, reject) => {
+  const bytesSent = await new Promise((resolve4, reject) => {
     const proc = spawn3(ffmpegPath, args, { stdio: ["ignore", "pipe", "pipe"] });
     let stderr = "";
     let lastSize = 0;
@@ -2640,7 +5110,7 @@ async function runOutputTest(options) {
     proc.on("close", (code) => {
       clearTimeout(watchdog);
       if (code === 0 || stalled) {
-        resolve2(lastSize);
+        resolve4(lastSize);
         return;
       }
       const detail = stderr.trim().split("\n").filter(Boolean).pop();
@@ -2807,7 +5277,7 @@ async function discoverModulators() {
 // server/systemInfo.ts
 import * as fs5 from "fs";
 import * as os2 from "os";
-import * as path7 from "path";
+import * as path11 from "path";
 function readCpuTimes() {
   let idle = 0;
   let total = 0;
@@ -2927,8 +5397,8 @@ function readNetwork() {
   const result = [];
   for (const name of Array.from(names).sort()) {
     if (name === "lo") continue;
-    const rxTotalBytes = readCounter(path7.join(NET_DIR, name, "statistics", "rx_bytes"));
-    const txTotalBytes = readCounter(path7.join(NET_DIR, name, "statistics", "tx_bytes"));
+    const rxTotalBytes = readCounter(path11.join(NET_DIR, name, "statistics", "rx_bytes"));
+    const txTotalBytes = readCounter(path11.join(NET_DIR, name, "statistics", "tx_bytes"));
     const previous = previousNet.get(name);
     let rxBytesPerSec = null;
     let txBytesPerSec = null;
@@ -2942,11 +5412,11 @@ function readNetwork() {
     if (rxTotalBytes !== null && txTotalBytes !== null) {
       previousNet.set(name, { rx: rxTotalBytes, tx: txTotalBytes, at: now });
     }
-    const speed = readCounter(path7.join(NET_DIR, name, "speed"));
+    const speed = readCounter(path11.join(NET_DIR, name, "speed"));
     result.push({
       name,
       addresses: interfaceAddresses(name),
-      state: readText(path7.join(NET_DIR, name, "operstate")),
+      state: readText(path11.join(NET_DIR, name, "operstate")),
       speedMbps: speed !== null && speed > 0 ? speed : null,
       rxBytesPerSec,
       txBytesPerSec,
@@ -2958,7 +5428,7 @@ function readNetwork() {
 }
 function databaseBytes() {
   try {
-    return fs5.statSync(path7.join(process.cwd(), "playout.db")).size;
+    return fs5.statSync(path11.join(process.cwd(), "playout.db")).size;
   } catch {
     return null;
   }
@@ -3008,6 +5478,407 @@ function readSystemStats() {
     databaseBytes: databaseBytes(),
     temperatures: readTemperatures(),
     network: readNetwork()
+  };
+}
+
+// server/downloadQueue.ts
+import fs6 from "fs";
+import path12 from "path";
+var QUEUE_CONFIG = {
+  ar: {
+    dir: process.env.DOWNLOAD_AR_QUEUE_DIR || process.env.DOWNLOAD_QUEUE_DIR || "/home/playout/Downloads/ch4-queue",
+    nasDir: process.env.DOWNLOAD_AR_NAS_DIR || process.env.DOWNLOAD_NAS_DIR || "/home/playout/PlayoutUploads/channel-4"
+  },
+  en: {
+    dir: process.env.DOWNLOAD_EN_QUEUE_DIR || "/home/playout/Downloads/ch5-queue",
+    nasDir: process.env.DOWNLOAD_EN_NAS_DIR || "/home/playout/PlayoutUploads/channel-5"
+  }
+};
+function safeName(name, index, ext) {
+  let clean = name.replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim().replace(/^\.+|\.+$/g, "");
+  const encoder = new TextEncoder();
+  while (encoder.encode(clean).length > 160 && clean.length > 1) {
+    clean = clean.slice(0, -1);
+  }
+  return `${String(index).padStart(3, "0")} - ${clean}.${ext}`;
+}
+function readQueue(queueDir) {
+  try {
+    const parsed = JSON.parse(fs6.readFileSync(path12.join(queueDir, "movies.json"), "utf8"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+function readDoneIds(queueDir) {
+  try {
+    const parsed = JSON.parse(fs6.readFileSync(path12.join(queueDir, "completed.json"), "utf8"));
+    return new Set(Array.isArray(parsed) ? parsed.map((id) => String(id)) : []);
+  } catch {
+    return /* @__PURE__ */ new Set();
+  }
+}
+function readLogTail(logFile, maxBytes = 512 * 1024) {
+  try {
+    const stat3 = fs6.statSync(logFile);
+    const size = stat3.size;
+    const start = Math.max(0, size - maxBytes);
+    const length = size - start;
+    const buffer = Buffer.alloc(length);
+    const fd = fs6.openSync(logFile, "r");
+    try {
+      fs6.readSync(fd, buffer, 0, length, start);
+    } finally {
+      fs6.closeSync(fd);
+    }
+    let text2 = buffer.toString("utf8");
+    if (start > 0) {
+      const nl = text2.indexOf("\n");
+      text2 = nl >= 0 ? text2.slice(nl + 1) : "";
+    }
+    return { text: text2, mtime: stat3.mtime };
+  } catch {
+    return { text: "", mtime: null };
+  }
+}
+function parseLog(logFile) {
+  const state = {
+    activeSid: null,
+    doneByFilename: /* @__PURE__ */ new Map(),
+    startedSids: /* @__PURE__ */ new Set(),
+    skippedFilenames: /* @__PURE__ */ new Set(),
+    errorBySid: /* @__PURE__ */ new Map(),
+    progressBySid: /* @__PURE__ */ new Map(),
+    lastLogAt: null
+  };
+  const { text: text2, mtime } = readLogTail(logFile);
+  if (mtime) state.lastLogAt = mtime.toISOString();
+  for (const line of text2.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const stamp = /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})/.exec(line);
+    if (stamp) state.lastLogAt = stamp[1].replace(" ", "T");
+    const start = /^\S+ \S+ \[\d+\/\d+\] START (\d+) /.exec(line);
+    if (start) {
+      const sid = start[1];
+      state.activeSid = sid;
+      state.startedSids.add(sid);
+      state.errorBySid.delete(sid);
+      state.progressBySid.delete(sid);
+      continue;
+    }
+    const size = /^\S+ \S+ \[\d+\/\d+\] (\d+) size=([\d.]+)GB\b/.exec(line);
+    if (size) {
+      const sid = size[1];
+      const existing = state.progressBySid.get(sid);
+      const totalBytes = Math.round(parseFloat(size[2]) * 1e9);
+      if (existing) existing.sizeBytes = totalBytes;
+      else state.progressBySid.set(sid, { downloadedBytes: 0, sizeBytes: totalBytes, percent: 0, speedKBps: 0 });
+      continue;
+    }
+    const progress = /^\S+ \S+ \[\d+\/\d+\] (\d+) progress ([\d.]+)\/([\d.]+) MB \(([\d.]+)%\) (\d+) KB\/s/.exec(line);
+    if (progress) {
+      const sid = progress[1];
+      state.activeSid = sid;
+      state.progressBySid.set(sid, {
+        downloadedBytes: Math.round(parseFloat(progress[2]) * 1e6),
+        sizeBytes: Math.round(parseFloat(progress[3]) * 1e6),
+        percent: parseFloat(progress[4]),
+        speedKBps: parseInt(progress[5], 10)
+      });
+      continue;
+    }
+    const done = /^\S+ \S+ \[\d+\/\d+\] DONE (.+?) size=(\d+) duration=(\d+)s added=/.exec(line);
+    if (done) {
+      state.doneByFilename.set(done[1], {
+        sizeBytes: parseInt(done[2], 10),
+        durationSeconds: parseInt(done[3], 10)
+      });
+      state.activeSid = null;
+      continue;
+    }
+    const skipped = /^\S+ \S+ \[\d+\/\d+\] SKIP already complete: (.+)$/.exec(line);
+    if (skipped) {
+      state.skippedFilenames.add(skipped[1]);
+      state.activeSid = null;
+      continue;
+    }
+    const error = /^\S+ \S+ \[\d+\/\d+\] ERROR (\d+): (.+)$/.exec(line);
+    if (error) {
+      const sid = error[1];
+      state.errorBySid.set(sid, error[2]);
+      if (state.activeSid === sid) state.activeSid = null;
+      continue;
+    }
+    if (/worker started:|worker finished:/.test(line)) {
+      state.activeSid = null;
+    }
+  }
+  return state;
+}
+function fileSizeIfExists(nasDir, filename) {
+  try {
+    return fs6.statSync(path12.join(nasDir, filename)).size;
+  } catch {
+    return null;
+  }
+}
+function getDownloadQueueStatus(queueKey = "ar") {
+  const { dir: queueDir, nasDir } = QUEUE_CONFIG[queueKey];
+  const queue = readQueue(queueDir);
+  const completedIds = readDoneIds(queueDir);
+  const logState = parseLog(path12.join(queueDir, "downloader.log"));
+  const now = Date.now();
+  const lastLogMs = logState.lastLogAt ? new Date(logState.lastLogAt).getTime() : 0;
+  const workerRunning = lastLogMs > 0 && now - lastLogMs < 5 * 60 * 1e3;
+  const items = queue.map((entry, i) => {
+    const index = i + 1;
+    const sid = String(entry.stream_id);
+    const ext = entry.ext || "mp4";
+    const filename = safeName(entry.name, index, ext);
+    const yearMatch = /\((\d{4})\)\s*$/.exec(entry.name);
+    const progress = logState.progressBySid.get(sid);
+    const doneMeta = logState.doneByFilename.get(filename);
+    const isDone = completedIds.has(sid) || Boolean(doneMeta) || logState.skippedFilenames.has(filename);
+    const error = logState.errorBySid.get(sid) ?? null;
+    const isActive = !isDone && logState.activeSid === sid && logState.startedSids.has(sid);
+    let status = "remaining";
+    if (isDone) status = "done";
+    else if (isActive) status = "downloading";
+    else if (error) status = "error";
+    let sizeBytes = doneMeta?.sizeBytes ?? null;
+    if (sizeBytes === null && isDone) sizeBytes = fileSizeIfExists(nasDir, filename);
+    if (sizeBytes === null && progress) sizeBytes = progress.sizeBytes;
+    let downloadedBytes = null;
+    if (isDone && sizeBytes !== null) downloadedBytes = sizeBytes;
+    else if (isActive && progress) downloadedBytes = progress.downloadedBytes;
+    const percent = isDone ? 100 : isActive && progress ? Math.min(100, progress.percent) : 0;
+    return {
+      index,
+      streamId: sid,
+      name: entry.name,
+      year: yearMatch ? parseInt(yearMatch[1], 10) : null,
+      ext,
+      rating: entry.rating ?? null,
+      category: typeof entry.category === "number" ? entry.category : null,
+      filename,
+      status,
+      sizeBytes,
+      downloadedBytes,
+      percent,
+      speedKBps: isActive && progress ? progress.speedKBps : null,
+      durationSeconds: doneMeta?.durationSeconds ?? null,
+      error: status === "error" ? error : null,
+      icon: entry.icon ?? null
+    };
+  });
+  const done = items.filter((item) => item.status === "done").length;
+  const downloading = items.filter((item) => item.status === "downloading").length;
+  const failed = items.filter((item) => item.status === "error").length;
+  const remaining = items.length - done - downloading - failed;
+  const bytesDone = items.reduce(
+    (sum, item) => sum + (item.status === "done" ? item.sizeBytes ?? 0 : 0),
+    0
+  );
+  const active = items.find((item) => item.status === "downloading") ?? null;
+  return {
+    total: items.length,
+    done,
+    downloading,
+    remaining,
+    failed,
+    bytesDone,
+    workerRunning,
+    lastLogAt: logState.lastLogAt,
+    active,
+    items,
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+
+// server/taskManager.ts
+import fs7 from "fs";
+import os3 from "os";
+import { execFile as execFile3 } from "child_process";
+import { promisify as promisify3 } from "util";
+var execFileAsync2 = promisify3(execFile3);
+var CLK_TCK = 100;
+var PAGE_SIZE = 4096;
+var previousProcs = /* @__PURE__ */ new Map();
+var previousProcAt = 0;
+var previousSockets = /* @__PURE__ */ new Map();
+var previousNetAt = 0;
+function isLoopback(endpoint) {
+  const host = endpoint.replace(/:\d+$/, "");
+  return host.startsWith("127.") || host === "::1" || host === "[::1]" || host === "localhost";
+}
+function readProcSample(pid, cores, now) {
+  try {
+    const stat3 = fs7.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const closeParen = stat3.lastIndexOf(")");
+    const openParen = stat3.indexOf("(");
+    if (closeParen < 0 || openParen < 0) return null;
+    const comm = stat3.slice(openParen + 1, closeParen);
+    const fields = stat3.slice(closeParen + 2).trim().split(/\s+/);
+    const utime = Number(fields[11]);
+    const stime = Number(fields[12]);
+    const startTime = Number(fields[19]);
+    if (!Number.isFinite(utime) || !Number.isFinite(stime) || !Number.isFinite(startTime)) return null;
+    const cmdRaw = fs7.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+    const cmdParts = cmdRaw.split("\0").filter(Boolean);
+    if (cmdParts.length === 0) return null;
+    const statm = fs7.readFileSync(`/proc/${pid}/statm`, "utf8").split(/\s+/);
+    const rssPages = Number(statm[1] ?? 0);
+    const memoryBytes = Number.isFinite(rssPages) ? Math.max(0, rssPages * PAGE_SIZE) : 0;
+    const ticks = utime + stime;
+    const name = (comm || cmdParts[0].split("/").pop() || "unknown").replace(/-MainThread$/, "");
+    let cpuPercent = 0;
+    const previous = previousProcs.get(pid);
+    const elapsed = (now - previousProcAt) / 1e3;
+    if (previous && previous.startTime === startTime && previousProcAt > 0 && elapsed > 0.05) {
+      const deltaTicks = ticks - previous.ticks;
+      if (deltaTicks >= 0) {
+        cpuPercent = deltaTicks / CLK_TCK / elapsed / cores * 100;
+      }
+    } else {
+      const uptime2 = os3.uptime();
+      const startedAt = startTime / CLK_TCK;
+      const lifetime = uptime2 - startedAt;
+      if (lifetime > 0.5) {
+        cpuPercent = ticks / CLK_TCK / lifetime / cores * 100;
+      }
+    }
+    cpuPercent = Math.max(0, Math.min(100, Math.round(cpuPercent * 100) / 100));
+    return {
+      sample: { pid, name, cpuPercent, memoryBytes },
+      snapshot: { ticks, startTime }
+    };
+  } catch {
+    return null;
+  }
+}
+async function readSocketSamples(now) {
+  let output = "";
+  try {
+    const result = await execFileAsync2("ss", ["-tinp"], { timeout: 3e3, maxBuffer: 8 * 1024 * 1024 });
+    output = String(result.stdout ?? "");
+  } catch (error) {
+    const stdout = error?.stdout;
+    output = stdout ? String(stdout) : "";
+  }
+  const sockets = [];
+  const lines = output.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line || line.startsWith(" ") || line.startsWith("	") || line.startsWith("State")) continue;
+    const userMatch = /users:\(\((.*)\)\)/.exec(line);
+    if (!userMatch) continue;
+    const tokens = line.trim().split(/\s+/);
+    const local = tokens[3] ?? "";
+    const peer = tokens[4] ?? "";
+    if (isLoopback(local) || isLoopback(peer)) continue;
+    const nextLine = lines[i + 1] ?? "";
+    const infoLine = nextLine.startsWith("	") || nextLine.startsWith(" ") ? nextLine : "";
+    const sent = Number(/bytes_sent:(\d+)/.exec(infoLine)?.[1] ?? 0);
+    const recv = Number(/bytes_received:(\d+)/.exec(infoLine)?.[1] ?? 0);
+    if (!Number.isFinite(sent) || !Number.isFinite(recv)) continue;
+    const pidMatches = Array.from(userMatch[1].matchAll(/"([^"]+)",pid=(\d+)/g));
+    for (const match of pidMatches) {
+      const pid = Number(match[2]);
+      if (!Number.isFinite(pid)) continue;
+      sockets.push({ key: `${pid}|${local}|${peer}`, pid, sent, recv });
+    }
+  }
+  const elapsed = previousNetAt > 0 ? (now - previousNetAt) / 1e3 : 0;
+  const perPid = /* @__PURE__ */ new Map();
+  const nextSockets = /* @__PURE__ */ new Map();
+  for (const socket of sockets) {
+    const prev = previousSockets.get(socket.key);
+    const current = perPid.get(socket.pid) ?? { sentPerSec: 0, recvPerSec: 0, connections: 0 };
+    current.connections += 1;
+    if (prev && prev.pid === socket.pid && elapsed > 0.05) {
+      const deltaSent = socket.sent >= prev.sent ? socket.sent - prev.sent : 0;
+      const deltaRecv = socket.recv >= prev.recv ? socket.recv - prev.recv : 0;
+      current.sentPerSec += deltaSent / elapsed;
+      current.recvPerSec += deltaRecv / elapsed;
+    }
+    perPid.set(socket.pid, current);
+    nextSockets.set(socket.key, { pid: socket.pid, sent: socket.sent, recv: socket.recv });
+  }
+  previousSockets = nextSockets;
+  previousNetAt = now;
+  perPid.forEach((stats) => {
+    stats.sentPerSec = Math.round(stats.sentPerSec);
+    stats.recvPerSec = Math.round(stats.recvPerSec);
+  });
+  return perPid;
+}
+async function getTaskManagerStatus() {
+  const now = Date.now();
+  const cores = Math.max(1, os3.cpus().length);
+  const memory = readMemory();
+  const cpuPercent = readCpuUsage();
+  const networkStats = readNetwork();
+  const socketStats = await readSocketSamples(now);
+  let pids = [];
+  try {
+    pids = fs7.readdirSync("/proc").filter((entry) => /^\d+$/.test(entry)).map(Number);
+  } catch {
+    pids = [];
+  }
+  const nextProcs = /* @__PURE__ */ new Map();
+  const apps = /* @__PURE__ */ new Map();
+  let totalProcesses = 0;
+  for (const pid of pids) {
+    const result = readProcSample(pid, cores, now);
+    if (!result) continue;
+    nextProcs.set(pid, result.snapshot);
+    totalProcesses += 1;
+    const { name, cpuPercent: procCpu, memoryBytes } = result.sample;
+    const net4 = socketStats.get(pid);
+    const app = apps.get(name) ?? {
+      name,
+      processCount: 0,
+      cpuPercent: 0,
+      memoryBytes: 0,
+      memoryPercent: 0,
+      rxBytesPerSec: 0,
+      txBytesPerSec: 0,
+      connections: 0
+    };
+    app.processCount += 1;
+    app.cpuPercent += procCpu;
+    app.memoryBytes += memoryBytes;
+    app.rxBytesPerSec += net4?.recvPerSec ?? 0;
+    app.txBytesPerSec += net4?.sentPerSec ?? 0;
+    app.connections += net4?.connections ?? 0;
+    apps.set(name, app);
+  }
+  previousProcs = nextProcs;
+  previousProcAt = now;
+  const appList = Array.from(apps.values()).map((app) => ({
+    ...app,
+    cpuPercent: Math.round(app.cpuPercent * 100) / 100,
+    memoryPercent: memory.totalBytes > 0 ? Math.round(app.memoryBytes / memory.totalBytes * 1e4) / 100 : 0
+  }));
+  appList.sort((a, b) => b.cpuPercent - a.cpuPercent || b.memoryBytes - a.memoryBytes || a.name.localeCompare(b.name));
+  const rxRates = networkStats.map((nic) => nic.rxBytesPerSec).filter((v) => v !== null);
+  const txRates = networkStats.map((nic) => nic.txBytesPerSec).filter((v) => v !== null);
+  const rxTotals = networkStats.map((nic) => nic.rxTotalBytes).filter((v) => v !== null);
+  const txTotals = networkStats.map((nic) => nic.txTotalBytes).filter((v) => v !== null);
+  return {
+    cpuPercent,
+    cores,
+    loadAverage: os3.loadavg().map((value) => Math.round(value * 100) / 100),
+    memory,
+    network: {
+      rxBytesPerSec: rxRates.length > 0 ? rxRates.reduce((sum, value) => sum + value, 0) : null,
+      txBytesPerSec: txRates.length > 0 ? txRates.reduce((sum, value) => sum + value, 0) : null,
+      rxTotalBytes: rxTotals.length > 0 ? rxTotals.reduce((sum, value) => sum + value, 0) : null,
+      txTotalBytes: txTotals.length > 0 ? txTotals.reduce((sum, value) => sum + value, 0) : null
+    },
+    totalProcesses,
+    apps: appList,
+    updatedAt: new Date(now).toISOString()
   };
 }
 
@@ -3121,7 +5992,7 @@ var appRouter = router({
         };
       });
     }),
-    get: publicProcedure.input(z2.object({ id: z2.number() })).query(async ({ input }) => {
+    get: publicProcedure.input(z3.object({ id: z3.number() })).query(async ({ input }) => {
       const db = getDb();
       if (!db) throw new TRPCError3({ code: "INTERNAL_SERVER_ERROR" });
       const [ch] = await db.select().from(channels).where(eq6(channels.id, input.id)).limit(1);
@@ -3137,10 +6008,11 @@ var appRouter = router({
       };
     }),
     create: publicProcedure.input(
-      z2.object({
-        name: z2.string().trim().min(1, "Channel name is required").max(60),
-        channelNumber: z2.number().int().min(1).max(1e3).optional(),
-        folderPath: z2.string().optional()
+      z3.object({
+        name: z3.string().trim().min(1, "Channel name is required").max(60),
+        channelNumber: z3.number().int().min(1).max(1e3).optional(),
+        folderPath: z3.string().optional(),
+        streamUrl: z3.string().trim().max(2048).optional()
       })
     ).mutation(async ({ input }) => {
       const db = getDb();
@@ -3157,11 +6029,16 @@ var appRouter = router({
           message: `Channel number ${channelNumber} is already in use`
         });
       }
+      const streamUrl = input.streamUrl?.trim() || null;
+      if (streamUrl && !/^https?:\/\//i.test(streamUrl)) {
+        throw new TRPCError3({ code: "BAD_REQUEST", message: "Live stream URL must start with http:// or https://" });
+      }
       const uploadFolder = await ensureChannelUploadFolder(channelNumber);
       await db.insert(channels).values({
         name: input.name,
         channelNumber,
         folderPath: input.folderPath?.trim() || uploadFolder || null,
+        streamUrl,
         status: "idle"
       });
       const [created] = await db.select({ id: channels.id, channelNumber: channels.channelNumber }).from(channels).where(eq6(channels.channelNumber, channelNumber)).limit(1);
@@ -3172,20 +6049,27 @@ var appRouter = router({
       return { success: true, id: created.id, channelNumber: created.channelNumber };
     }),
     update: publicProcedure.input(
-      z2.object({
-        id: z2.number(),
-        name: z2.string().trim().min(1, "Channel name is required").max(60).optional(),
-        folderPath: z2.string().optional(),
-        loopEnabled: z2.boolean().optional()
+      z3.object({
+        id: z3.number(),
+        name: z3.string().trim().min(1, "Channel name is required").max(60).optional(),
+        folderPath: z3.string().optional(),
+        streamUrl: z3.string().trim().max(2048).nullable().optional(),
+        loopEnabled: z3.boolean().optional()
       })
     ).mutation(async ({ input }) => {
       const db = getDb();
       if (!db) throw new TRPCError3({ code: "INTERNAL_SERVER_ERROR" });
       const { id, ...data } = input;
+      if (data.streamUrl !== void 0) {
+        data.streamUrl = data.streamUrl?.trim() || null;
+        if (data.streamUrl && !/^https?:\/\//i.test(data.streamUrl)) {
+          throw new TRPCError3({ code: "BAD_REQUEST", message: "Live stream URL must start with http:// or https://" });
+        }
+      }
       await db.update(channels).set(data).where(eq6(channels.id, id));
       return { success: true };
     }),
-    delete: publicProcedure.input(z2.object({ id: z2.number() })).mutation(async ({ input }) => {
+    delete: publicProcedure.input(z3.object({ id: z3.number() })).mutation(async ({ input }) => {
       const db = getDb();
       if (!db) throw new TRPCError3({ code: "INTERNAL_SERVER_ERROR" });
       const [channel] = await db.select().from(channels).where(eq6(channels.id, input.id)).limit(1);
@@ -3199,22 +6083,22 @@ var appRouter = router({
       liveConversionJobs.delete(input.id);
       return { success: true, name: channel.name, channelNumber: channel.channelNumber };
     }),
-    start: publicProcedure.input(z2.object({ id: z2.number() })).mutation(async ({ input }) => {
+    start: publicProcedure.input(z3.object({ id: z3.number() })).mutation(async ({ input }) => {
       return streamEngine.startChannel(input.id);
     }),
-    stop: publicProcedure.input(z2.object({ id: z2.number() })).mutation(async ({ input }) => {
+    stop: publicProcedure.input(z3.object({ id: z3.number() })).mutation(async ({ input }) => {
       return streamEngine.stopChannel(input.id);
     }),
-    restart: publicProcedure.input(z2.object({ id: z2.number() })).mutation(async ({ input }) => {
+    restart: publicProcedure.input(z3.object({ id: z3.number() })).mutation(async ({ input }) => {
       return streamEngine.restartChannel(input.id);
     }),
-    skipEpisode: publicProcedure.input(z2.object({ id: z2.number() })).mutation(async ({ input }) => {
+    skipEpisode: publicProcedure.input(z3.object({ id: z3.number() })).mutation(async ({ input }) => {
       return streamEngine.skipEpisode(input.id);
     }),
-    playEpisode: publicProcedure.input(z2.object({ id: z2.number(), episodeId: z2.number() })).mutation(async ({ input }) => {
+    playEpisode: publicProcedure.input(z3.object({ id: z3.number(), episodeId: z3.number() })).mutation(async ({ input }) => {
       return streamEngine.playEpisode(input.id, input.episodeId);
     }),
-    resume: publicProcedure.input(z2.object({ id: z2.number() })).mutation(async ({ input }) => {
+    resume: publicProcedure.input(z3.object({ id: z3.number() })).mutation(async ({ input }) => {
       return streamEngine.resumeChannel(input.id);
     }),
     resumeAll: publicProcedure.mutation(async () => {
@@ -3234,7 +6118,7 @@ var appRouter = router({
   }),
   // ─── Episodes ─────────────────────────────────────────────────────────────
   episodes: router({
-    list: publicProcedure.input(z2.object({ channelId: z2.number() })).query(async ({ input }) => {
+    list: publicProcedure.input(z3.object({ channelId: z3.number() })).query(async ({ input }) => {
       const db = getDb();
       if (!db) return [];
       const logoApplied = streamEngine.isLogoOverlayEnabled();
@@ -3242,12 +6126,12 @@ var appRouter = router({
       return rows.map((ep) => ({ ...ep, logoApplied }));
     }),
     add: publicProcedure.input(
-      z2.object({
-        channelId: z2.number(),
-        filename: z2.string(),
-        filePath: z2.string(),
-        sortOrder: z2.number().default(0),
-        durationSeconds: z2.number().default(0)
+      z3.object({
+        channelId: z3.number(),
+        filename: z3.string(),
+        filePath: z3.string(),
+        sortOrder: z3.number().default(0),
+        durationSeconds: z3.number().default(0)
       })
     ).mutation(async ({ input }) => {
       const db = getDb();
@@ -3257,13 +6141,13 @@ var appRouter = router({
       return { success: true };
     }),
     addBatch: publicProcedure.input(
-      z2.object({
-        channelId: z2.number(),
-        files: z2.array(
-          z2.object({
-            filename: z2.string(),
-            filePath: z2.string(),
-            durationSeconds: z2.number().default(0)
+      z3.object({
+        channelId: z3.number(),
+        files: z3.array(
+          z3.object({
+            filename: z3.string(),
+            filePath: z3.string(),
+            durationSeconds: z3.number().default(0)
           })
         )
       })
@@ -3307,7 +6191,7 @@ var appRouter = router({
     // convert every episode the concat demuxer cannot play to H.264/AAC.
     // Encoding takes minutes for long files, so the job runs in the background
     // and reports per-episode progress to the channel log.
-    convertAll: publicProcedure.input(z2.object({ channelId: z2.number() })).mutation(async ({ input }) => {
+    convertAll: publicProcedure.input(z3.object({ channelId: z3.number() })).mutation(async ({ input }) => {
       const db = getDb();
       if (!db) throw new TRPCError3({ code: "INTERNAL_SERVER_ERROR" });
       if (liveConversionJobs.get(input.channelId)?.running) {
@@ -3416,7 +6300,7 @@ var appRouter = router({
       })();
       return { started: true, total: rows.length };
     }),
-    conversionStatus: publicProcedure.input(z2.object({ channelId: z2.number() })).query(async ({ input }) => {
+    conversionStatus: publicProcedure.input(z3.object({ channelId: z3.number() })).query(async ({ input }) => {
       const live = liveConversionJobs.get(input.channelId);
       if (live) return live;
       const db = getDb();
@@ -3441,16 +6325,16 @@ var appRouter = router({
       );
       return job;
     }),
-    remove: publicProcedure.input(z2.object({ id: z2.number() })).mutation(async ({ input }) => {
+    remove: publicProcedure.input(z3.object({ id: z3.number() })).mutation(async ({ input }) => {
       const db = getDb();
       if (!db) throw new TRPCError3({ code: "INTERNAL_SERVER_ERROR" });
       await db.delete(episodes).where(eq6(episodes.id, input.id));
       return { success: true };
     }),
     reorder: publicProcedure.input(
-      z2.object({
-        channelId: z2.number(),
-        orderedIds: z2.array(z2.number())
+      z3.object({
+        channelId: z3.number(),
+        orderedIds: z3.array(z3.number())
       })
     ).mutation(async ({ input }) => {
       const db = getDb();
@@ -3462,19 +6346,19 @@ var appRouter = router({
     }),
     // Append-mode import: scans a folder and adds only NEW files (skips duplicates by filePath)
     importFromFolder: publicProcedure.input(
-      z2.object({
-        channelId: z2.number(),
-        folderPath: z2.string()
+      z3.object({
+        channelId: z3.number(),
+        folderPath: z3.string()
       })
     ).mutation(async ({ input }) => {
       const db = getDb();
       if (!db) throw new TRPCError3({ code: "INTERNAL_SERVER_ERROR" });
       let scannedFiles = [];
       try {
-        const files = await readdir(input.folderPath);
+        const files = await readdir2(input.folderPath);
         scannedFiles = files.filter((f) => isVideoFile(f)).sort().map((f) => ({
           filename: f,
-          filePath: join7(input.folderPath, f)
+          filePath: join10(input.folderPath, f)
         }));
       } catch {
         throw new TRPCError3({ code: "BAD_REQUEST", message: `Cannot read folder: ${input.folderPath}` });
@@ -3521,7 +6405,7 @@ var appRouter = router({
       if (newFiles.length > 0) streamEngine.schedulePlaylistRefresh(input.channelId);
       return { added: newFiles.length, skipped, total: scannedFiles.length };
     }),
-    clearAll: publicProcedure.input(z2.object({ channelId: z2.number() })).mutation(async ({ input }) => {
+    clearAll: publicProcedure.input(z3.object({ channelId: z3.number() })).mutation(async ({ input }) => {
       const db = getDb();
       if (!db) throw new TRPCError3({ code: "INTERNAL_SERVER_ERROR" });
       await db.delete(episodes).where(eq6(episodes.channelId, input.channelId));
@@ -3531,22 +6415,22 @@ var appRouter = router({
   }),
   // ─── Stream Config ─────────────────────────────────────────────────────────
   streamConfig: router({
-    get: publicProcedure.input(z2.object({ channelId: z2.number() })).query(async ({ input }) => {
+    get: publicProcedure.input(z3.object({ channelId: z3.number() })).query(async ({ input }) => {
       const db = getDb();
       if (!db) return null;
       const [cfg] = await db.select().from(streamConfigs).where(eq6(streamConfigs.channelId, input.channelId)).limit(1);
       return cfg ?? null;
     }),
     update: publicProcedure.input(
-      z2.object({
-        channelId: z2.number(),
-        outputIp: z2.string().refine(isValidIpv4, "Output IP must be a valid IPv4 address").optional(),
-        outputPort: z2.number().min(1).max(65535).optional(),
-        bitrateMbps: z2.number().min(5).max(10).optional(),
-        resolution: z2.enum(["1080p", "720p", "SD"]).optional(),
-        protocol: z2.enum(["rtp", "udp"]).optional(),
-        secondaryIp: z2.string().refine(isValidIpv4, "Secondary IP must be a valid IPv4 address").nullable().optional(),
-        secondaryPort: z2.number().min(1).max(65535).nullable().optional()
+      z3.object({
+        channelId: z3.number(),
+        outputIp: z3.string().refine(isValidIpv4, "Output IP must be a valid IPv4 address").optional(),
+        outputPort: z3.number().min(1).max(65535).optional(),
+        bitrateMbps: z3.number().min(5).max(10).optional(),
+        resolution: z3.enum(["1080p", "720p", "SD"]).optional(),
+        protocol: z3.enum(["rtp", "udp"]).optional(),
+        secondaryIp: z3.string().refine(isValidIpv4, "Secondary IP must be a valid IPv4 address").nullable().optional(),
+        secondaryPort: z3.number().min(1).max(65535).nullable().optional()
       })
     ).mutation(async ({ input }) => {
       const db = getDb();
@@ -3569,7 +6453,7 @@ var appRouter = router({
     }),
     // Send a short test stream to the saved destination and report the traffic
     // that actually left each interface.
-    testOutput: publicProcedure.input(z2.object({ channelId: z2.number() })).mutation(async ({ input }) => {
+    testOutput: publicProcedure.input(z3.object({ channelId: z3.number() })).mutation(async ({ input }) => {
       const db = getDb();
       if (!db) throw new TRPCError3({ code: "INTERNAL_SERVER_ERROR" });
       const [config] = await db.select().from(streamConfigs).where(eq6(streamConfigs.channelId, input.channelId)).limit(1);
@@ -3624,24 +6508,29 @@ var appRouter = router({
       if (!db) return [];
       return db.select().from(streamConfigs);
     }),
-    getFfmpegCommand: publicProcedure.input(z2.object({ channelId: z2.number() })).query(async ({ input }) => {
+    getFfmpegCommand: publicProcedure.input(z3.object({ channelId: z3.number() })).query(async ({ input }) => {
       const db = getDb();
       if (!db) return "";
       const [cfg] = await db.select().from(streamConfigs).where(eq6(streamConfigs.channelId, input.channelId)).limit(1);
       if (!cfg) return "";
-      const allEps = await db.select().from(episodes).where(eq6(episodes.channelId, input.channelId)).orderBy(asc3(episodes.sortOrder)).limit(1);
-      const ep = allEps[0];
-      if (!ep) {
-        console.log(`[FFmpeg] No episodes found for channel ${input.channelId}`);
-      } else {
-        console.log(`[FFmpeg] Using episode: ${ep.filePath}`);
-      }
-      let filePath = ep?.filePath ?? "D:\\channels\\channel1\\S01E001.mp4";
-      if (ep?.filePath) {
-        const match = ep.filePath.match(/S\d{2}E\d{3}/);
-        if (match) {
-          const dir = ep.filePath.substring(0, ep.filePath.lastIndexOf("\\") + 1);
-          filePath = dir + match[0] + ".mp4";
+      const [ch] = await db.select().from(channels).where(eq6(channels.id, input.channelId)).limit(1);
+      let filePath = ch?.streamUrl?.trim() ?? "";
+      const live = filePath.length > 0;
+      if (!live) {
+        const allEps = await db.select().from(episodes).where(eq6(episodes.channelId, input.channelId)).orderBy(asc3(episodes.sortOrder)).limit(1);
+        const ep = allEps[0];
+        if (!ep) {
+          console.log(`[FFmpeg] No episodes found for channel ${input.channelId}`);
+        } else {
+          console.log(`[FFmpeg] Using episode: ${ep.filePath}`);
+        }
+        filePath = ep?.filePath ?? "D:\\channels\\channel1\\S01E001.mp4";
+        if (ep?.filePath) {
+          const match = ep.filePath.match(/S\d{2}E\d{3}/);
+          if (match) {
+            const dir = ep.filePath.substring(0, ep.filePath.lastIndexOf("\\") + 1);
+            filePath = dir + match[0] + ".mp4";
+          }
         }
       }
       const qamRows = await db.select().from(qamConfig).limit(1);
@@ -3653,7 +6542,8 @@ var appRouter = router({
         cfg.bitrateMbps,
         cfg.resolution,
         cfg.protocol,
-        sourceIp
+        sourceIp,
+        live
       );
       return cmd.replace(/-c:a aac/g, "-c:a libmp3lame");
     })
@@ -3710,11 +6600,11 @@ var appRouter = router({
         candidates.set(name, addrs?.[0]?.mac ?? "");
       }
       try {
-        for (const name of await readdir("/sys/class/net")) {
+        for (const name of await readdir2("/sys/class/net")) {
           if (candidates.has(name)) continue;
           let mac = "";
           try {
-            mac = (await readFile2(`/sys/class/net/${name}/address`, "utf8")).trim();
+            mac = (await readFile3(`/sys/class/net/${name}/address`, "utf8")).trim();
           } catch {
           }
           candidates.set(name, mac);
@@ -3793,9 +6683,9 @@ var appRouter = router({
       };
     }),
     selectInterface: publicProcedure.input(
-      z2.object({
-        nicName: z2.string(),
-        sourceIp: z2.string().min(1, "That interface has no IPv4 address yet")
+      z3.object({
+        nicName: z3.string(),
+        sourceIp: z3.string().min(1, "That interface has no IPv4 address yet")
       })
     ).mutation(async ({ input }) => {
       const db = getDb();
@@ -3843,12 +6733,12 @@ var appRouter = router({
   }),
   // ─── Folder Scan ────────────────────────────────────────────────────────────
   folderScan: router({
-    list: publicProcedure.input(z2.object({ folderPath: z2.string() })).query(async ({ input }) => {
+    list: publicProcedure.input(z3.object({ folderPath: z3.string() })).query(async ({ input }) => {
       try {
-        const files = await readdir(input.folderPath);
+        const files = await readdir2(input.folderPath);
         const videoFiles = files.filter((f) => isVideoFile(f)).map((f) => ({
           filename: f,
-          filePath: join7(input.folderPath, f)
+          filePath: join10(input.folderPath, f)
         }));
         const probed = [];
         for (const file of videoFiles) {
@@ -3867,12 +6757,20 @@ var appRouter = router({
   usage: router({
     summary: publicProcedure.query(() => usageSummary())
   }),
+  // ─── Download Queue ────────────────────────────────────────────────────────
+  downloads: router({
+    status: publicProcedure.input(z3.object({ queue: z3.enum(["ar", "en"]).default("ar") }).optional()).query(({ input }) => getDownloadQueueStatus(input?.queue ?? "ar"))
+  }),
+  // ─── Task Manager ──────────────────────────────────────────────────────────
+  taskManager: router({
+    status: publicProcedure.query(() => getTaskManagerStatus())
+  }),
   // ─── Logs ────────────────────────────────────────────────────────────────────────────
   logs: router({
     list: publicProcedure.input(
-      z2.object({
-        channelId: z2.number().optional(),
-        limit: z2.number().default(100)
+      z3.object({
+        channelId: z3.number().optional(),
+        limit: z3.number().default(100)
       })
     ).query(async ({ input }) => {
       const db = getDb();
@@ -3883,7 +6781,7 @@ var appRouter = router({
       }
       return query;
     }),
-    clear: publicProcedure.input(z2.object({ channelId: z2.number().optional() })).mutation(async ({ input }) => {
+    clear: publicProcedure.input(z3.object({ channelId: z3.number().optional() })).mutation(async ({ input }) => {
       const db = getDb();
       if (!db) throw new TRPCError3({ code: "INTERNAL_SERVER_ERROR" });
       if (input.channelId) {
@@ -3935,34 +6833,34 @@ async function createContext(opts) {
 
 // server/_core/vite.ts
 import express from "express";
-import fs7 from "fs";
+import fs9 from "fs";
 import { nanoid } from "nanoid";
-import path9 from "path";
+import path14 from "path";
 import { createServer as createViteServer } from "vite";
 
 // vite.config.ts
 import { jsxLocPlugin } from "@builder.io/vite-plugin-jsx-loc";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import fs6 from "node:fs";
-import path8 from "node:path";
+import fs8 from "node:fs";
+import path13 from "node:path";
 import { defineConfig } from "vite";
 import { vitePluginManusRuntime } from "vite-plugin-manus-runtime";
 var PROJECT_ROOT = import.meta.dirname;
-var LOG_DIR = path8.join(PROJECT_ROOT, ".manus-logs");
+var LOG_DIR = path13.join(PROJECT_ROOT, ".manus-logs");
 var MAX_LOG_SIZE_BYTES = 1 * 1024 * 1024;
 var TRIM_TARGET_BYTES = Math.floor(MAX_LOG_SIZE_BYTES * 0.6);
 function ensureLogDir() {
-  if (!fs6.existsSync(LOG_DIR)) {
-    fs6.mkdirSync(LOG_DIR, { recursive: true });
+  if (!fs8.existsSync(LOG_DIR)) {
+    fs8.mkdirSync(LOG_DIR, { recursive: true });
   }
 }
 function trimLogFile(logPath, maxSize) {
   try {
-    if (!fs6.existsSync(logPath) || fs6.statSync(logPath).size <= maxSize) {
+    if (!fs8.existsSync(logPath) || fs8.statSync(logPath).size <= maxSize) {
       return;
     }
-    const lines = fs6.readFileSync(logPath, "utf-8").split("\n");
+    const lines = fs8.readFileSync(logPath, "utf-8").split("\n");
     const keptLines = [];
     let keptBytes = 0;
     const targetSize = TRIM_TARGET_BYTES;
@@ -3973,19 +6871,19 @@ function trimLogFile(logPath, maxSize) {
       keptLines.unshift(lines[i]);
       keptBytes += lineBytes;
     }
-    fs6.writeFileSync(logPath, keptLines.join("\n"), "utf-8");
+    fs8.writeFileSync(logPath, keptLines.join("\n"), "utf-8");
   } catch {
   }
 }
 function writeToLogFile(source, entries) {
   if (entries.length === 0) return;
   ensureLogDir();
-  const logPath = path8.join(LOG_DIR, `${source}.log`);
+  const logPath = path13.join(LOG_DIR, `${source}.log`);
   const lines = entries.map((entry) => {
     const ts = (/* @__PURE__ */ new Date()).toISOString();
     return `[${ts}] ${JSON.stringify(entry)}`;
   });
-  fs6.appendFileSync(logPath, `${lines.join("\n")}
+  fs8.appendFileSync(logPath, `${lines.join("\n")}
 `, "utf-8");
   trimLogFile(logPath, MAX_LOG_SIZE_BYTES);
 }
@@ -4060,16 +6958,16 @@ var vite_config_default = defineConfig({
   plugins,
   resolve: {
     alias: {
-      "@": path8.resolve(import.meta.dirname, "client", "src"),
-      "@shared": path8.resolve(import.meta.dirname, "shared"),
-      "@assets": path8.resolve(import.meta.dirname, "attached_assets")
+      "@": path13.resolve(import.meta.dirname, "client", "src"),
+      "@shared": path13.resolve(import.meta.dirname, "shared"),
+      "@assets": path13.resolve(import.meta.dirname, "attached_assets")
     }
   },
-  envDir: path8.resolve(import.meta.dirname),
-  root: path8.resolve(import.meta.dirname, "client"),
-  publicDir: path8.resolve(import.meta.dirname, "client", "public"),
+  envDir: path13.resolve(import.meta.dirname),
+  root: path13.resolve(import.meta.dirname, "client"),
+  publicDir: path13.resolve(import.meta.dirname, "client", "public"),
   build: {
-    outDir: path8.resolve(import.meta.dirname, "dist/public"),
+    outDir: path13.resolve(import.meta.dirname, "dist/public"),
     emptyOutDir: true
   },
   server: {
@@ -4107,13 +7005,13 @@ async function setupVite(app, server) {
   app.use("*", async (req, res, next) => {
     const url = req.originalUrl;
     try {
-      const clientTemplate = path9.resolve(
+      const clientTemplate = path14.resolve(
         import.meta.dirname,
         "../..",
         "client",
         "index.html"
       );
-      let template = await fs7.promises.readFile(clientTemplate, "utf-8");
+      let template = await fs9.promises.readFile(clientTemplate, "utf-8");
       template = template.replace(
         `src="/src/main.tsx"`,
         `src="/src/main.tsx?v=${nanoid()}"`
@@ -4127,15 +7025,15 @@ async function setupVite(app, server) {
   });
 }
 function serveStatic(app) {
-  const distPath = process.env.NODE_ENV === "development" ? path9.resolve(import.meta.dirname, "../..", "dist", "public") : path9.resolve(import.meta.dirname, "public");
-  if (!fs7.existsSync(distPath)) {
+  const distPath = process.env.NODE_ENV === "development" ? path14.resolve(import.meta.dirname, "../..", "dist", "public") : path14.resolve(import.meta.dirname, "public");
+  if (!fs9.existsSync(distPath)) {
     console.error(
       `Could not find the build directory: ${distPath}, make sure to build the client first`
     );
   }
   app.use(express.static(distPath));
   app.use("*", (_req, res) => {
-    res.sendFile(path9.resolve(distPath, "index.html"));
+    res.sendFile(path14.resolve(distPath, "index.html"));
   });
 }
 
@@ -4170,6 +7068,7 @@ CREATE TABLE IF NOT EXISTS \`channels\` (
   \`channelNumber\` integer NOT NULL,
   \`name\` text NOT NULL,
   \`folderPath\` text,
+  \`streamUrl\` text,
   \`loopEnabled\` integer DEFAULT 1 NOT NULL,
   \`status\` text DEFAULT 'idle' NOT NULL,
   \`currentEpisodeIndex\` integer DEFAULT 0 NOT NULL,
@@ -4279,6 +7178,10 @@ async function initDatabase() {
       await db.run(stmt);
     }
     console.log("[DB Init] Tables created/verified");
+    try {
+      await db.run("ALTER TABLE `channels` ADD COLUMN `streamUrl` text");
+    } catch {
+    }
     for (const statement of [
       "ALTER TABLE `stream_configs` ADD COLUMN `secondaryIp` text",
       "ALTER TABLE `stream_configs` ADD COLUMN `secondaryPort` integer"
@@ -4372,12 +7275,12 @@ async function initDatabase() {
 
 // server/_core/index.ts
 function isPortAvailable(port) {
-  return new Promise((resolve2) => {
-    const server = net.createServer();
+  return new Promise((resolve4) => {
+    const server = net3.createServer();
     server.listen(port, () => {
-      server.close(() => resolve2(true));
+      server.close(() => resolve4(true));
     });
-    server.on("error", () => resolve2(false));
+    server.on("error", () => resolve4(false));
   });
 }
 async function findAvailablePort(startPort = 3e3) {
@@ -4388,11 +7291,11 @@ async function findAvailablePort(startPort = 3e3) {
   }
   throw new Error(`No available port found starting from ${startPort}`);
 }
-var LOCK_FILE = path10.join(process.cwd(), ".playout.lock");
+var LOCK_FILE = path15.join(process.cwd(), ".playout.lock");
 function acquireInstanceLock() {
   const lockPid = () => {
     try {
-      return Number(fs8.readFileSync(LOCK_FILE, "utf8").trim());
+      return Number(fs10.readFileSync(LOCK_FILE, "utf8").trim());
     } catch {
       return Number.NaN;
     }
@@ -4406,7 +7309,7 @@ function acquireInstanceLock() {
     }
   };
   try {
-    fs8.writeFileSync(LOCK_FILE, String(process.pid), { flag: "wx" });
+    fs10.writeFileSync(LOCK_FILE, String(process.pid), { flag: "wx" });
   } catch {
     const other = lockPid();
     if (Number.isFinite(other) && other > 0 && isAlive(other)) {
@@ -4415,11 +7318,11 @@ function acquireInstanceLock() {
       );
       process.exit(1);
     }
-    fs8.writeFileSync(LOCK_FILE, String(process.pid));
+    fs10.writeFileSync(LOCK_FILE, String(process.pid));
   }
   const release2 = () => {
     try {
-      if (lockPid() === process.pid) fs8.unlinkSync(LOCK_FILE);
+      if (lockPid() === process.pid) fs10.unlinkSync(LOCK_FILE);
     } catch {
     }
   };
@@ -4439,11 +7342,31 @@ async function startServer() {
   await streamEngine.init();
   const app = express2();
   const server = createServer(app);
-  app.use(express2.json({ limit: "50mb" }));
-  app.use(express2.urlencoded({ limit: "50mb", extended: true }));
+  const jsonBody = express2.json({ limit: "50mb" });
+  const formBody = express2.urlencoded({ limit: "50mb", extended: true });
+  app.use((req, res, next) => {
+    const requestPath = req.path;
+    const isRawStream = requestPath === "/public/dav" || requestPath.startsWith("/public/dav/") || requestPath === "/public/upload" || requestPath === "/public/buffy-terminal/upload" || requestPath === "/public/api/upload" || requestPath === "/public/api/file" && req.method === "PUT";
+    if (isRawStream) {
+      next();
+      return;
+    }
+    jsonBody(req, res, (jsonError2) => {
+      if (jsonError2) {
+        next(jsonError2);
+        return;
+      }
+      formBody(req, res, next);
+    });
+  });
   registerStorageProxy(app);
   registerOAuthRoutes(app);
   registerUploadRoute(app);
+  registerPublicFolderRoute(app);
+  registerPublicApiRoute(app);
+  registerPublicMcpRoute(app);
+  registerPublicWebDavRoute(app);
+  registerPublicTerminalProxy(app, server);
   app.use(
     "/api/trpc",
     createExpressMiddleware({

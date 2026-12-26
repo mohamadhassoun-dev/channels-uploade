@@ -37,6 +37,7 @@ import {
   routeDeviceFor,
 } from "./netTargets";
 import { flushUsage, queueUsageBytes } from "./usage";
+import { ensureLiveHttpProxy } from "./liveHttpProxy";
 import { channels, episodes, streamConfigs, streamLogs, qamConfig } from "../drizzle/schema";
 import { eq, asc } from "drizzle-orm";
 
@@ -71,6 +72,16 @@ interface EpisodeRow {
   filePath: string;
   durationSeconds: number;
   sortOrder: number;
+}
+
+/** Only hostname-based URLs need the local DNS-safe proxy. */
+function needsLiveProxy(url: string): boolean {
+  try {
+    const hostname = new URL(url).hostname;
+    return !/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) && !hostname.includes(":");
+  } catch {
+    return false;
+  }
 }
 
 /** True when the IPv4 address is assigned to one of this host's interfaces. */
@@ -155,6 +166,57 @@ export function resolveChannelLogoPath(): string | null {
   return null;
 }
 
+/** Strip queue numbering and extension so the overlay shows only the movie name. */
+function movieDisplayName(filename: string): string {
+  const withoutExt = filename.replace(/\.[^.]+$/, "");
+  return withoutExt.replace(/^\d+\s*-\s*/, "").trim() || withoutExt;
+}
+
+function escapeAssText(text: string): string {
+  return text
+    .replace(/\\/g, "\\\\")
+    .replace(/\{/g, "\\{")
+    .replace(/\}/g, "\\}")
+    .replace(/[\r\n]+/g, " ");
+}
+
+/** Movie queues (channel-4 AR / channel-5 EN) get the movie name text overlay. */
+function isMovieChannelEpisodeList(eps: Array<{ filePath: string }>): boolean {
+  return eps.some((ep) => {
+    const folder = path.basename(path.dirname(ep.filePath));
+    return folder === "channel-4" || folder === "channel-5";
+  });
+}
+
+/** Write an ASS subtitle file that renders only the movie name at bottom-left. */
+function writeMovieTitleAss(channelId: number, filename: string): string | null {
+  try {
+    const assPath = path.join(os.tmpdir(), `playout_title_ch${channelId}.ass`);
+    const text = escapeAssText(movieDisplayName(filename));
+    const ass = [
+      "[Script Info]",
+      "ScriptType: v4.00+",
+      "PlayResX: 1920",
+      "PlayResY: 1080",
+      "WrapStyle: 2",
+      "ScaledBorderAndShadow: yes",
+      "",
+      "[V4+ Styles]",
+      "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+      "Style: Movie,DejaVu Sans,52,&H00FFFFFF,&H000000FF,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,1,67,60,56,1",
+      "",
+      "[Events]",
+      "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+      `Dialogue: 0,0:00:00.00,9:59:59.00,Movie,,0,0,0,,${text}`,
+      "",
+    ].join("\n");
+    fs.writeFileSync(assPath, ass, "utf8");
+    return assPath;
+  } catch {
+    return null;
+  }
+}
+
 class StreamEngine extends EventEmitter {
   private states = new Map<number, ChannelState>();
   private processes = new Map<number, ChildProcess>();
@@ -169,6 +231,10 @@ class StreamEngine extends EventEmitter {
   private refreshing = new Set<number>();
   /** Last cumulative FFmpeg size= per channel, for usage deltas. */
   private lastSizes = new Map<number, number>();
+  /** Channels playing movie episodes with per-episode poster overlays. */
+  private movieLogoRuns = new Set<number>();
+  /** Episode index currently spawned for a movie poster channel. */
+  private movieLogoIndex = new Map<number, number>();
   private usageTimer: NodeJS.Timeout | null = null;
   private initialized = false;
 
@@ -313,30 +379,39 @@ class StreamEngine extends EventEmitter {
     const [ch] = await db.select().from(channels).where(eq(channels.id, channelId)).limit(1);
     if (!ch) return { success: false, message: "Channel not found" };
 
-    const eps = await db
-      .select()
-      .from(episodes)
-      .where(eq(episodes.channelId, channelId))
-      .orderBy(asc(episodes.sortOrder));
+    const liveUrl = ch.streamUrl?.trim() || "";
+    let validEps: EpisodeRow[] = [];
 
-    if (eps.length === 0) {
-      return { success: false, message: "No episodes configured for this channel" };
-    }
-
-    // Validate episode files exist
-    const validEps = eps.filter((ep) => {
-      try {
-        return fs.existsSync(ep.filePath);
-      } catch {
-        return false;
+    if (liveUrl) {
+      if (!/^https?:\/\//i.test(liveUrl)) {
+        return { success: false, message: "Live stream URL must start with http:// or https://" };
       }
-    });
+    } else {
+      const eps = await db
+        .select()
+        .from(episodes)
+        .where(eq(episodes.channelId, channelId))
+        .orderBy(asc(episodes.sortOrder));
 
-    if (validEps.length === 0) {
-      return {
-        success: false,
-        message: "No valid episode files found. Check that file paths exist on this server.",
-      };
+      if (eps.length === 0) {
+        return { success: false, message: "No episodes configured for this channel" };
+      }
+
+      // Validate episode files exist
+      validEps = eps.filter((ep) => {
+        try {
+          return fs.existsSync(ep.filePath);
+        } catch {
+          return false;
+        }
+      });
+
+      if (validEps.length === 0) {
+        return {
+          success: false,
+          message: "No valid episode files found. Check that file paths exist on this server.",
+        };
+      }
     }
 
     const [config] = await db
@@ -373,11 +448,11 @@ class StreamEngine extends EventEmitter {
     // of starting over at episode 1. A caller can also force a specific episode
     // index (dashboard skip / play custom episode), which starts that episode
     // from its beginning.
-    const playlistSeconds = validEps.reduce((sum, ep) => sum + ep.durationSeconds, 0);
+    const playlistSeconds = liveUrl ? 0 : validEps.reduce((sum, ep) => sum + ep.durationSeconds, 0);
     let startOffset = 0;
     let startIndex = 0;
-    const customStart = options.startIndex !== undefined;
-    if (customStart) {
+    const customStart = !liveUrl && options.startIndex !== undefined;
+    if (!liveUrl && customStart) {
       startIndex = Math.min(
         Math.max(0, Math.floor(options.startIndex!)),
         validEps.length - 1
@@ -385,7 +460,7 @@ class StreamEngine extends EventEmitter {
       startOffset = validEps
         .slice(0, startIndex)
         .reduce((sum, ep) => sum + ep.durationSeconds, 0);
-    } else if (options.resume && ch.elapsedSeconds > 0) {
+    } else if (!liveUrl && options.resume && ch.elapsedSeconds > 0) {
       startOffset = playlistSeconds > 0 ? ch.elapsedSeconds % playlistSeconds : ch.elapsedSeconds;
       startIndex = startOffset > 0 ? resolveEpisodeIndex(validEps, startOffset) : 0;
     }
@@ -487,11 +562,12 @@ class StreamEngine extends EventEmitter {
     this.restartAttempts.set(channelId, 0);
 
     // Update state to starting
+    const nowPlaying = liveUrl ? "Live stream" : (validEps[startIndex]?.filename ?? "");
     const state: ChannelState = {
       channelId,
       status: "starting",
       currentEpisodeIndex: startIndex,
-      currentEpisodeName: validEps[startIndex]?.filename ?? "",
+      currentEpisodeName: nowPlaying,
       elapsedSeconds: startOffset,
       totalSeconds: playlistSeconds,
       startedAt: new Date(),
@@ -506,7 +582,7 @@ class StreamEngine extends EventEmitter {
       .set({
         status: "starting",
         currentEpisodeIndex: startIndex,
-        currentEpisodeName: validEps[startIndex]?.filename ?? "",
+        currentEpisodeName: nowPlaying,
         elapsedSeconds: startOffset,
       })
       .where(eq(channels.id, channelId));
@@ -514,26 +590,248 @@ class StreamEngine extends EventEmitter {
     await this.addLog(
       channelId,
       "info",
-      customStart
-        ? `Starting channel "${ch.name}" at episode ${startIndex + 1}/${validEps.length}: "${validEps[startIndex]?.filename ?? ""}" → udp://${config.outputIp}:${config.outputPort}`
-        : startOffset > 0
-          ? `Resuming channel "${ch.name}" at ${formatClock(startOffset)} — episode ${startIndex + 1}/${validEps.length} → udp://${config.outputIp}:${config.outputPort}`
-          : `Starting channel "${ch.name}" with ${validEps.length} episodes → udp://${config.outputIp}:${config.outputPort}`
+      liveUrl
+        ? `Starting live channel "${ch.name}" from ${liveUrl} → udp://${config.outputIp}:${config.outputPort}`
+        : customStart
+          ? `Starting channel "${ch.name}" at episode ${startIndex + 1}/${validEps.length}: "${validEps[startIndex]?.filename ?? ""}" → udp://${config.outputIp}:${config.outputPort}`
+          : startOffset > 0
+            ? `Resuming channel "${ch.name}" at ${formatClock(startOffset)} — episode ${startIndex + 1}/${validEps.length} → udp://${config.outputIp}:${config.outputPort}`
+            : `Starting channel "${ch.name}" with ${validEps.length} episodes → udp://${config.outputIp}:${config.outputPort}`
     );
 
-    // Write concat playlist and spawn FFmpeg
-    this.spawnConcatProcess(
-      channelId,
-      config,
-      validEps,
-      sourceIp,
-      loop,
-      startOffset,
-      customStart ? startIndex : undefined
-    );
+    if (liveUrl) {
+      await this.spawnLiveProcess(channelId, config, liveUrl, sourceIp);
+    } else {
+      // Write concat playlist and spawn FFmpeg
+      this.spawnConcatProcess(
+        channelId,
+        config,
+        validEps,
+        sourceIp,
+        loop,
+        startOffset,
+        customStart ? startIndex : undefined
+      );
+    }
 
     this.emit("stateChange", channelId, state);
     return { success: true, message: "Channel starting..." };
+  }
+
+  // ─── Spawn live stream input (HLS / HTTP) ────────────────────────────────
+
+  private async spawnLiveProcess(
+    channelId: number,
+    config: {
+      outputIp: string;
+      outputPort: number;
+      bitrateMbps: number;
+      resolution: string;
+      codec: string;
+      protocol: string;
+      secondaryIp?: string | null;
+      secondaryPort?: number | null;
+    },
+    liveUrl: string,
+    sourceIp: string | undefined
+  ) {
+    const ffmpegPath = resolveFfmpegBinary("ffmpeg");
+    if (!ffmpegPath) {
+      const message = ffmpegMissingMessage("ffmpeg");
+      this.addLog(channelId, "error", message);
+      await this.setChannelError(channelId, message);
+      return;
+    }
+
+    // IP-literal sources connect directly. Hostname sources go through the
+    // local proxy so the bundled FFmpeg never resolves DNS itself.
+    let httpProxy: string | undefined;
+    if (needsLiveProxy(liveUrl)) {
+      try {
+        httpProxy = await ensureLiveHttpProxy();
+      } catch (error) {
+        this.addLog(
+          channelId,
+          "warn",
+          `Live proxy unavailable (${(error as Error).message}) — trying direct connection`
+        );
+      }
+    }
+
+    // The channel may have been stopped while the proxy was starting.
+    const preState = this.states.get(channelId);
+    if (!preState || preState.status === "idle" || preState.status === "stopping") return;
+
+    const cmd = this.buildFfmpegArgs(
+      liveUrl,
+      config.outputIp,
+      config.outputPort,
+      config.bitrateMbps,
+      config.resolution,
+      config.protocol,
+      sourceIp,
+      false,
+      true,
+      config.secondaryIp && config.secondaryPort
+        ? { ip: config.secondaryIp, port: config.secondaryPort }
+        : null,
+      true,
+      httpProxy
+    );
+
+    this.addLog(channelId, "debug", `FFmpeg: ${ffmpegPath} ${cmd.join(" ")}`);
+
+    let proc: ChildProcess;
+    try {
+      proc = spawn(ffmpegPath, cmd, {
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: false,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.addLog(
+        channelId,
+        "error",
+        `Failed to spawn FFmpeg (${ffmpegPath}): ${msg}. ${ffmpegMissingMessage("ffmpeg")}`
+      );
+      await this.setChannelError(channelId, `FFmpeg not found: ${msg}`);
+      return;
+    }
+
+    this.processes.set(channelId, proc);
+
+    const state = this.states.get(channelId);
+    if (state) {
+      state.status = "active";
+      state.currentEpisodeIndex = 0;
+      state.currentEpisodeName = "Live stream";
+      state.elapsedSeconds = 0;
+      state.totalSeconds = 0;
+      state.pid = proc.pid;
+      state.startedAt = new Date();
+      this.states.set(channelId, { ...state });
+    }
+
+    const db = getDb();
+    if (db) {
+      db.update(channels)
+        .set({
+          status: "active",
+          currentEpisodeIndex: 0,
+          currentEpisodeName: "Live stream",
+          elapsedSeconds: 0,
+          totalSeconds: 0,
+        })
+        .where(eq(channels.id, channelId))
+        .catch(() => {});
+    }
+
+    // A live process that stays up for a while should get a fresh set of
+    // reconnect attempts after a later source drop.
+    const resetTimer = setTimeout(() => {
+      if (this.processes.get(channelId) === proc) this.restartAttempts.set(channelId, 0);
+    }, 30_000);
+    resetTimer.unref?.();
+
+    this.addLog(
+      channelId,
+      "info",
+      `Streaming live source ${liveUrl} → udp://${config.outputIp}:${config.outputPort}`
+    );
+
+    proc.stderr?.on("data", (data: Buffer) => {
+      const line = data.toString().trim();
+      const speedMatch = line.match(/speed=\s*([\d.]+)x/);
+      if (speedMatch) {
+        const parsed = Number(speedMatch[1]);
+        const current = this.states.get(channelId);
+        if (current && Number.isFinite(parsed) && parsed > 0) {
+          current.speed = parsed;
+          this.states.set(channelId, current);
+        }
+      }
+      const sizeMatch = line.match(/size=\s*(\d+)\s*(?:KiB|kB)/i);
+      if (sizeMatch) {
+        const total = Number(sizeMatch[1]) * 1024;
+        const previous = this.lastSizes.get(channelId);
+        this.lastSizes.set(channelId, total);
+        const current = this.states.get(channelId);
+        if (current) {
+          current.outputBytes = total;
+          this.states.set(channelId, current);
+        }
+        if (previous !== undefined && total > previous) {
+          queueUsageBytes(channelId, total - previous);
+        }
+      }
+      if (
+        line.includes("Error") ||
+        line.includes("error") ||
+        line.includes("frame=") ||
+        line.includes("fps=") ||
+        line.includes("bitrate=")
+      ) {
+        this.addLog(channelId, line.toLowerCase().includes("error") ? "error" : "debug", line);
+      }
+    });
+
+    proc.stdout?.on("data", (data: Buffer) => {
+      this.addLog(channelId, "debug", data.toString().trim());
+    });
+
+    this.startProgressTimer(channelId, []);
+
+    proc.on("exit", (code, signal) => {
+      const currentState = this.states.get(channelId);
+      if (!currentState || currentState.status === "idle" || currentState.status === "stopping") {
+        return;
+      }
+
+      const timer = this.timers.get(channelId);
+      if (timer) {
+        clearInterval(timer);
+        this.timers.delete(channelId);
+      }
+
+      if (signal === "SIGKILL" || signal === "SIGTERM") {
+        return;
+      }
+
+      if (this.isFatalExit(code, signal)) {
+        const errMsg = `Live FFmpeg exited fatally (code=${code}, signal=${signal}). Check the live URL and FFmpeg installation.`;
+        this.addLog(channelId, "error", errMsg);
+        void this.setChannelError(channelId, errMsg);
+        return;
+      }
+
+      const attempts = (this.restartAttempts.get(channelId) ?? 0) + 1;
+      this.restartAttempts.set(channelId, attempts);
+
+      if (attempts > MAX_RESTART_ATTEMPTS) {
+        const errMsg = `Live FFmpeg exited ${attempts} times (code=${code}). Giving up — check the live source URL.`;
+        this.addLog(channelId, "error", errMsg);
+        void this.setChannelError(channelId, errMsg);
+        return;
+      }
+
+      this.addLog(
+        channelId,
+        "warn",
+        `Live source ended (code=${code}) — reconnecting (attempt ${attempts}/${MAX_RESTART_ATTEMPTS})`
+      );
+
+      setTimeout(() => {
+        const latestState = this.states.get(channelId);
+        if (latestState && (latestState.status === "active" || latestState.status === "starting")) {
+          void this.spawnLiveProcess(channelId, config, liveUrl, sourceIp);
+        }
+      }, 3000);
+    });
+
+    proc.on("error", (err) => {
+      this.addLog(channelId, "error", `FFmpeg process error: ${err.message}`);
+      void this.setChannelError(channelId, err.message);
+    });
   }
 
   // ─── Write concat playlist and spawn FFmpeg ───────────────────────────────
@@ -581,13 +879,29 @@ class StreamEngine extends EventEmitter {
       .slice(0, startIndex)
       .reduce((sum, ep) => sum + ep.durationSeconds, 0);
     const inpoint = seekSeconds > 0 ? Math.max(0, seekSeconds - offsetBeforeStart) : 0;
-    const runEps = startIndex > 0 ? eps.slice(startIndex) : eps;
+    // Movie channels (with cached posters) play one movie per FFmpeg run so the
+    // movie poster overlay changes with each movie. The exit handler advances
+    // to the next episode when the current file ends.
+    const moviePosterMode = isMovieChannelEpisodeList(eps);
+    if (moviePosterMode) {
+      this.movieLogoRuns.add(channelId);
+      this.movieLogoIndex.set(channelId, startIndex);
+      this.resumeRuns.delete(channelId);
+    } else {
+      this.movieLogoRuns.delete(channelId);
+      this.movieLogoIndex.delete(channelId);
+    }
+    const runEps = moviePosterMode
+      ? [eps[startIndex]!]
+      : startIndex > 0
+        ? eps.slice(startIndex)
+        : eps;
     // A partial run starts at a chosen episode, plays to the end, then exits so
     // the exit handler can resume the normal full loop from episode 1. Disable
     // FFmpeg's own loop for this run so it does not loop the sliced playlist.
-    const partialRun = (seekSeconds > 0 || startIndex > 0) && loop;
+    const partialRun = !moviePosterMode && (seekSeconds > 0 || startIndex > 0) && loop;
     if (partialRun) this.resumeRuns.add(channelId);
-    else this.resumeRuns.delete(channelId);
+    else if (!moviePosterMode) this.resumeRuns.delete(channelId);
 
     // Write a temporary concat playlist file
     const playlistPath = path.join(os.tmpdir(), `playout_ch${channelId}.txt`);
@@ -610,6 +924,9 @@ class StreamEngine extends EventEmitter {
       return;
     }
 
+    const episodeTitlePath = moviePosterMode
+      ? writeMovieTitleAss(channelId, eps[startIndex]?.filename ?? "")
+      : null;
     const cmd = this.buildFfmpegArgs(
       playlistPath,
       config.outputIp,
@@ -619,10 +936,13 @@ class StreamEngine extends EventEmitter {
       config.protocol,
       sourceIp,
       true, // useConcat
-      partialRun ? false : loop,
+      moviePosterMode ? false : partialRun ? false : loop,
       config.secondaryIp && config.secondaryPort
         ? { ip: config.secondaryIp, port: config.secondaryPort }
-        : null
+        : null,
+      false,
+      undefined,
+      episodeTitlePath
     );
 
     this.addLog(channelId, "debug", `FFmpeg: ${ffmpegPath} ${cmd.join(" ")}`);
@@ -751,6 +1071,39 @@ class StreamEngine extends EventEmitter {
 
       if (signal === "SIGKILL" || signal === "SIGTERM") {
         return; // Intentional kill — stopChannel handles state update
+      }
+
+      // Movie poster channels run one movie at a time: when the file ends,
+      // continue with the next movie so its poster overlay is swapped in.
+      if (code === 0 && this.movieLogoRuns.has(channelId)) {
+        if (!loop) {
+          this.movieLogoRuns.delete(channelId);
+          this.movieLogoIndex.delete(channelId);
+          this.addLog(channelId, "info", "Movie finished — looping disabled, channel stopped");
+          void this.stopChannel(channelId);
+          return;
+        }
+        const currentEps = this.episodeLists.get(channelId) ?? eps;
+        if (currentEps.length === 0) return;
+        const lastIndex = Math.min(
+          Math.max(0, this.movieLogoIndex.get(channelId) ?? currentState.currentEpisodeIndex),
+          currentEps.length - 1
+        );
+        const nextIndex = (lastIndex + 1) % currentEps.length;
+        const nextOffset = currentEps
+          .slice(0, nextIndex)
+          .reduce((sum, ep) => sum + ep.durationSeconds, 0);
+        this.restartAttempts.set(channelId, 0);
+        this.spawnConcatProcess(
+          channelId,
+          config,
+          currentEps,
+          sourceIp,
+          loop,
+          nextOffset,
+          nextIndex
+        );
+        return;
       }
 
       // The resume run reached the last episode — switch to the normal looping
@@ -885,6 +1238,8 @@ class StreamEngine extends EventEmitter {
     // Reset restart counter
     this.restartAttempts.delete(channelId);
     this.lastSizes.delete(channelId);
+    this.movieLogoRuns.delete(channelId);
+    this.movieLogoIndex.delete(channelId);
     await flushUsage();
 
     // Keep the position so Resume can continue where the channel stopped.
@@ -1205,7 +1560,10 @@ class StreamEngine extends EventEmitter {
     sourceIp?: string,
     useConcat = false,
     loop = true,
-    secondary?: { ip: string; port: number } | null
+    secondary?: { ip: string; port: number } | null,
+    live = false,
+    httpProxy?: string,
+    titleAssPath?: string | null
   ): string[] {
     const resMap: Record<string, string> = {
       "1080p": "1920x1080",
@@ -1223,7 +1581,12 @@ class StreamEngine extends EventEmitter {
 
     const args: string[] = [];
 
-    if (useConcat) {
+    if (live) {
+      // Live HLS/HTTP input has its own clock; never pace it with -re.
+      args.push("-rw_timeout", "15000000");
+      if (httpProxy) args.push("-http_proxy", httpProxy);
+      args.push("-i", filePath);
+    } else if (useConcat) {
       // Pace the concat input at real time. Without -re FFmpeg encodes as fast as
       // the CPU allows (measured 9x) and floods the modulator far above -muxrate.
       args.push("-re");
@@ -1246,22 +1609,44 @@ class StreamEngine extends EventEmitter {
     // playlists. Keeping the overlay alive via repeatlast is both cheap and
     // stable for every source format and loop boundary.
     const logoPath = resolveChannelLogoPath();
-    if (logoPath) {
-      args.push("-i", logoPath);
+    let titleOverlayPath: string | null = null;
+    if (titleAssPath) {
+      try {
+        if (fs.existsSync(titleAssPath)) titleOverlayPath = titleAssPath;
+      } catch {
+        // Ignore missing subtitle file
+      }
+    }
+    if (logoPath || titleOverlayPath) {
       const [outWidth, outHeight] = size.split("x").map(Number);
-      const logoWidth = Math.max(48, Math.round(outWidth * 0.11));
       const margin = Math.max(8, Math.round(outWidth * 0.015));
       // Left side, shifted slightly right of the corner (50% further left
       // than the previous 4% offset).
       const logoX = margin + Math.round(outWidth * 0.02);
-      args.push(
-        "-filter_complex",
-        `[0:v]scale=${outWidth}:${outHeight}[vbase];` +
-          `[1:v]scale=${logoWidth}:-1,format=rgba[logo];` +
-          `[vbase][logo]overlay=${logoX}:${margin}:eof_action=repeat:repeatlast=1[vout]`,
-        "-map", "[vout]",
-        "-map", "0:a:0?"
-      );
+      const filters: string[] = [`[0:v]scale=${outWidth}:${outHeight}[vbase]`];
+      let current = "vbase";
+      if (logoPath) {
+        args.push("-i", logoPath);
+        const logoWidth = Math.max(48, Math.round(outWidth * 0.11));
+        filters.push(`[1:v]scale=${logoWidth}:-1,format=rgba[logo]`);
+        filters.push(
+          `[${current}][logo]overlay=${logoX}:${margin}:eof_action=repeat:repeatlast=1[vlogo]`
+        );
+        current = "vlogo";
+      }
+      if (titleOverlayPath) {
+        const escaped = titleOverlayPath
+          .replace(/\\/g, "\\\\")
+          .replace(/:/g, "\\:")
+          .replace(/'/g, "\\'");
+        filters.push(`[${current}]subtitles='${escaped}'[vout]`);
+        current = "vout";
+      }
+      if (current !== "vout") {
+        // Logo-only chain keeps the same output label as the original command.
+        filters[filters.length - 1] = filters[filters.length - 1]!.replace("[vlogo]", "[vout]");
+      }
+      args.push("-filter_complex", filters.join(";"), "-map", "[vout]", "-map", "0:a:0?");
     }
 
     args.push(
@@ -1302,8 +1687,8 @@ class StreamEngine extends EventEmitter {
       // targets. Each destination must be a separate tee slave.
       const primaryUrl = `udp://${outputIp}:${outputPort}?pkt_size=1316`;
       const secondaryUrl = `udp://${secondary.ip}:${secondary.port}?pkt_size=1316`;
-      // With the logo overlay the streams are already mapped to [vout] + audio.
-      if (!logoPath) args.push("-map", "0");
+      // With the logo/title overlay the streams are already mapped to [vout] + audio.
+      if (!logoPath && !titleOverlayPath) args.push("-map", "0");
       args.push("-f", "tee", `[f=mpegts]${primaryUrl}|[f=mpegts]${secondaryUrl}`);
     } else {
       args.push("-pkt_size", "1316", url);
@@ -1322,7 +1707,8 @@ class StreamEngine extends EventEmitter {
     bitrateMbps: number,
     resolution: string,
     protocol: string,
-    sourceIp?: string
+    sourceIp?: string,
+    live = false
   ): string {
     const args = this.buildFfmpegArgs(
       filePath,
@@ -1332,7 +1718,10 @@ class StreamEngine extends EventEmitter {
       resolution,
       protocol,
       sourceIp,
-      false // single-file preview
+      false, // single-file preview
+      true,
+      null,
+      live
     );
     return "ffmpeg " + args.map((a) => (a.includes(" ") ? `"${a}"` : a)).join(" ");
   }

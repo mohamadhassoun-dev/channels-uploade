@@ -1,0 +1,16 @@
+[Unit]
+Description=Cloudflare quick tunnel for Playout public NAS
+After=network-online.target playout.service
+Wants=network-online.target playout.service
+
+[Service]
+Type=simple
+# Quick tunnel: no Cloudflare account needed; URL changes when this unit restarts.
+ExecStart=/home/playout/channels-uploade/.tools/cloudflared/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:3000
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

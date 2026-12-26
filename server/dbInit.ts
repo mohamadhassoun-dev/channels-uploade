@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS \`channels\` (
   \`channelNumber\` integer NOT NULL,
   \`name\` text NOT NULL,
   \`folderPath\` text,
+  \`streamUrl\` text,
   \`loopEnabled\` integer DEFAULT 1 NOT NULL,
   \`status\` text DEFAULT 'idle' NOT NULL,
   \`currentEpisodeIndex\` integer DEFAULT 0 NOT NULL,
@@ -151,6 +152,13 @@ export async function initDatabase() {
       await db.run(stmt as any);
     }
     console.log("[DB Init] Tables created/verified");
+
+    // Optional live source URL for databases created earlier
+    try {
+      await db.run("ALTER TABLE `channels` ADD COLUMN `streamUrl` text" as any);
+    } catch {
+      // Column already exists — nothing to do
+    }
 
     // Optional second destination per channel (e.g. VLC) for databases created earlier
     for (const statement of [

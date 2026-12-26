@@ -28,6 +28,8 @@ export const channels = sqliteTable("channels", {
   channelNumber: integer("channelNumber").notNull().unique(), // 1-2 (DEXIN SPTS inputs)
   name: text("name").notNull(),
   folderPath: text("folderPath"),
+  /** Optional live HLS/stream URL; when set, playback ignores local episodes. */
+  streamUrl: text("streamUrl"),
   loopEnabled: integer("loopEnabled", { mode: "boolean" }).default(true).notNull(),
   status: text("status", { enum: ["idle", "active", "error", "starting", "stopping"] })
     .default("idle")

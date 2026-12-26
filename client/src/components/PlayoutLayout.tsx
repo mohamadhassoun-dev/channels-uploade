@@ -6,6 +6,8 @@ import {
   ScrollText,
   Activity,
   BarChart3,
+  Download,
+  Gauge,
   Radio,
   ChevronRight,
   Zap,
@@ -19,6 +21,9 @@ const navItems = [
   { href: "/logs", label: "Logs", icon: ScrollText, description: "Stream & FFmpeg logs" },
   { href: "/usage", label: "Data Usage", icon: BarChart3, description: "Hourly to all-time volume" },
   { href: "/system", label: "System Status", icon: Activity, description: "Server health & stats" },
+  { href: "/downloads/ar", label: "Downloads AR", icon: Download, description: "Channel 4 Arabic movie queue" },
+  { href: "/downloads/en", label: "Downloads EN", icon: Download, description: "Channel 5 English movie queue" },
+  { href: "/task-manager", label: "Task Manager", icon: Gauge, description: "CPU, memory & network by app" },
 ];
 
 interface PlayoutLayoutProps {
@@ -33,16 +38,22 @@ export default function PlayoutLayout({ children }: PlayoutLayoutProps) {
 
   const activeCount = summary?.active ?? 0;
   const errorCount = summary?.error ?? 0;
+  const isNavActive = (href: string) =>
+    location === href ||
+    (href === "/channels" && (location === "/" || location.startsWith("/channels"))) ||
+    (href === "/downloads/ar" && (location === "/downloads" || location === "/downloads/ar"));
 
   return (
     <div className="flex h-screen bg-background overflow-hidden">
       {/* Sidebar */}
       <aside className="w-64 flex flex-col border-r border-border bg-sidebar shrink-0">
         {/* Logo */}
-        <div className="flex items-center gap-3 px-5 py-5 border-b border-sidebar-border">
-          <div className="w-9 h-9 rounded-lg bg-primary/15 border border-primary/30 flex items-center justify-center">
-            <Radio className="w-5 h-5 text-primary" />
-          </div>
+        <div className="flex items-center gap-3 px-5 py-4 border-b border-sidebar-border">
+          <img
+            src="/edenlink-logo.png"
+            alt="EdenLink"
+            className="h-12 w-auto shrink-0 object-contain"
+          />
           <div>
             <div className="text-sm font-semibold text-sidebar-foreground tracking-wide">
               PlayoutServer
@@ -77,9 +88,7 @@ export default function PlayoutLayout({ children }: PlayoutLayoutProps) {
         <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
           {navItems.map((item) => {
             const Icon = item.icon;
-            const isActive =
-              location === item.href ||
-              (item.href === "/channels" && (location === "/" || location.startsWith("/channels")));
+            const isActive = isNavActive(item.href);
 
             return (
               <Link key={item.href} href={item.href}>
@@ -129,18 +138,10 @@ export default function PlayoutLayout({ children }: PlayoutLayoutProps) {
         {/* Top bar */}
         <header className="h-14 flex items-center justify-between px-6 border-b border-border bg-card/50 shrink-0">
           <div className="flex items-center gap-3">
-            {navItems.find(
-              (n) =>
-                location === n.href ||
-                (n.href === "/channels" && (location === "/" || location.startsWith("/channels")))
-            ) && (
+            {navItems.find((n) => isNavActive(n.href)) && (
               <>
                 {(() => {
-                  const item = navItems.find(
-                    (n) =>
-                      location === n.href ||
-                      (n.href === "/channels" && (location === "/" || location.startsWith("/channels")))
-                  );
+                  const item = navItems.find((n) => isNavActive(n.href));
                   const Icon = item?.icon ?? Tv2;
                   return (
                     <>
